@@ -43,6 +43,20 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 [测试配置与逐轮数据](docs/benchmarks/fec-send-cohort/README.md)。
 
+### 裸协议与 TCP/H2 隧道自动探速：qtcp 与 Linux BBR
+
+1 Gbps 正向瓶颈，300 ms RTT，MTU 1500；2 vCPU i3-8100，发送 128 MiB / 接收 256 MiB 名义缓冲区一致。qtcp 使用默认自动探速，TCP/H2 隧道启用 TLS 1.3 双向认证；每个条件两轮，60 秒预热 + 60 秒测量，全部数据逐字节校验。
+
+![分层自动探速实收吞吐对照](docs/benchmarks/layered-auto/auto-rate-goodput.svg)
+
+| 链路条件 | 裸 Linux BBR (Mbps) | 裸 qtcp (Mbps) | TCP+TLS (Mbps) | H2+mTLS (Mbps) |
+| --- | ---: | ---: | ---: | ---: |
+| 无损伤 | 884.3 | 961.8 | 960.1 | 960.3 |
+| 10% 丢包 | 653.0 | 799.2 | 704.4 | 684.0 |
+| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 318.9 | 596.6 | 555.2 | 532.8 |
+
+[测试配置与逐轮数据](docs/benchmarks/layered-auto/README.md)。
+
 ### EasyTier 自动探速：qtcp 与 Linux BBR
 
 同一 EasyTier 构建与安全模式，仅切换外层传输，内层 TCP 使用 CUBIC。1 Gbps 正向瓶颈，300 ms RTT，MTU 1500（虚拟网卡 MTU 1352）；2 vCPU i3-8100，发送 128 MiB / 接收 256 MiB 名义缓冲区一致。每个条件两轮，60 秒预热 + 60 秒测量，全部数据逐字节校验。

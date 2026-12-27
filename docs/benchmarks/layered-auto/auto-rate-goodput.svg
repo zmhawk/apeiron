@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="930" height="497" viewBox="0 0 930 497" role="img" aria-labelledby="title desc">
+<title id="title">自动探速：裸协议与 qtcp 隧道</title><desc id="desc">有效实收吞吐，各方案按相同链路条件的两轮均值。</desc>
+<rect x="0.5" y="0.5" width="929" height="496" rx="12" fill="#fff" stroke="#d3dbe6"/>
+<g font-family="system-ui,-apple-system,BlinkMacSystemFont,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif">
+<text x="24.00" y="35.00" font-size="23" fill="#243248" font-weight="700" text-anchor="start">自动探速：裸协议与 qtcp 隧道</text>
+<text x="24.00" y="60.00" font-size="13" fill="#5c677a" font-weight="400" text-anchor="start">1000 Mbps · RTT 300 ms · 预热 60s + 测量 60s</text>
+<rect x="24.00" y="79.00" width="15.00" height="12.00" rx="2" fill="#777b84"/>
+<text x="47.00" y="90.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">Linux BBR</text>
+<rect x="242.00" y="79.00" width="15.00" height="12.00" rx="2" fill="#1760b0"/>
+<text x="265.00" y="90.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">裸 qtcp</text>
+<rect x="460.00" y="79.00" width="15.00" height="12.00" rx="2" fill="#b97813"/>
+<text x="483.00" y="90.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">qtcp TCP+TLS</text>
+<rect x="678.00" y="79.00" width="15.00" height="12.00" rx="2" fill="#8762ad"/>
+<text x="701.00" y="90.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">qtcp H2+mTLS</text>
+<line x1="200.00" y1="110" x2="200.00" y2="450" stroke="#d6dee9"/>
+<text x="200.00" y="473.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">0</text>
+<line x1="276.25" y1="110" x2="276.25" y2="450" stroke="#d6dee9"/>
+<text x="276.25" y="473.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">125</text>
+<line x1="352.50" y1="110" x2="352.50" y2="450" stroke="#d6dee9"/>
+<text x="352.50" y="473.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">250</text>
+<line x1="428.75" y1="110" x2="428.75" y2="450" stroke="#d6dee9"/>
+<text x="428.75" y="473.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">375</text>
+<line x1="505.00" y1="110" x2="505.00" y2="450" stroke="#d6dee9"/>
+<text x="505.00" y="473.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">500</text>
+<line x1="581.25" y1="110" x2="581.25" y2="450" stroke="#d6dee9"/>
+<text x="581.25" y="473.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">625</text>
+<line x1="657.50" y1="110" x2="657.50" y2="450" stroke="#d6dee9"/>
+<text x="657.50" y="473.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">750</text>
+<line x1="733.75" y1="110" x2="733.75" y2="450" stroke="#d6dee9"/>
+<text x="733.75" y="473.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">875</text>
+<line x1="810.00" y1="110" x2="810.00" y2="450" stroke="#d6dee9"/>
+<text x="810.00" y="473.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="middle">1000</text>
+<text x="24.00" y="166.00" font-size="15" fill="#243248" font-weight="600" text-anchor="start">无损伤</text>
+<rect x="200.00" y="116.00" width="539.43" height="20.00" rx="2" fill="#777b84"/>
+<text x="747.43" y="131.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">884.3</text>
+<rect x="200.00" y="140.00" width="586.70" height="20.00" rx="2" fill="#1760b0"/>
+<text x="794.70" y="155.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">961.8</text>
+<rect x="200.00" y="164.00" width="585.67" height="20.00" rx="2" fill="#b97813"/>
+<text x="793.67" y="179.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">960.1</text>
+<rect x="200.00" y="188.00" width="585.78" height="20.00" rx="2" fill="#8762ad"/>
+<text x="793.78" y="203.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">960.3</text>
+<line x1="24" x2="906" y1="221" y2="221" stroke="#e9edf3"/>
+<text x="24.00" y="281.00" font-size="15" fill="#243248" font-weight="600" text-anchor="start">10% 丢包</text>
+<rect x="200.00" y="231.00" width="398.33" height="20.00" rx="2" fill="#777b84"/>
+<text x="606.33" y="246.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">653.0</text>
+<rect x="200.00" y="255.00" width="487.50" height="20.00" rx="2" fill="#1760b0"/>
+<text x="695.50" y="270.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">799.2</text>
+<rect x="200.00" y="279.00" width="429.71" height="20.00" rx="2" fill="#b97813"/>
+<text x="637.71" y="294.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">704.4</text>
+<rect x="200.00" y="303.00" width="417.27" height="20.00" rx="2" fill="#8762ad"/>
+<text x="625.27" y="318.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">684.0</text>
+<line x1="24" x2="906" y1="336" y2="336" stroke="#e9edf3"/>
+<text x="24.00" y="388.00" font-size="15" fill="#243248" font-weight="600" text-anchor="start">10% 丢包</text>
+<text x="24.00" y="407.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="start">5 ms 抖动 · 1% 乱序</text>
+<rect x="200.00" y="346.00" width="194.53" height="20.00" rx="2" fill="#777b84"/>
+<text x="402.53" y="361.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">318.9</text>
+<rect x="200.00" y="370.00" width="363.94" height="20.00" rx="2" fill="#1760b0"/>
+<text x="571.94" y="385.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">596.6</text>
+<rect x="200.00" y="394.00" width="338.70" height="20.00" rx="2" fill="#b97813"/>
+<text x="546.70" y="409.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">555.2</text>
+<rect x="200.00" y="418.00" width="325.04" height="20.00" rx="2" fill="#8762ad"/>
+<text x="533.04" y="433.00" font-size="14" fill="#243248" font-weight="600" text-anchor="start">532.8</text>
+<text x="906.00" y="473.00" font-size="12" fill="#5c677a" font-weight="400" text-anchor="end">实收 Mbps</text>
+</g>
+</svg>

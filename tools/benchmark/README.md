@@ -60,7 +60,7 @@ sudo python3 tools/benchmark/tunnel.py "${common[@]}" --backend tunnel --protoco
 sudo python3 tools/benchmark/tunnel.py "${common[@]}" --backend tunnel --protocol h2 \
   --binary target/release/examples/qtcp_tunnel --output /tmp/h2.json
 python3 tools/benchmark/compare_layers.py /tmp/{bbr,qtcp,tcp,h2}.json --svg /tmp/layers.svg
-````
+```
 
 图表按每个链路条件的两轮实收均值展示；三个 qtcp 入口必须来自同一源码版本，Linux BBR 使用相同容量、系统与测试入口。TCP/H2 隧道的本地转发和 TLS 开销计入有效实收，不把裸协议与隧道视为相同功能。
 
