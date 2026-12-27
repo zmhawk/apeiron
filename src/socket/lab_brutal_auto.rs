@@ -260,6 +260,8 @@ impl AutoRate {
         }
     }
 
+    pub(super) fn startup(&self) -> bool { self.phase == Phase::Startup }
+
     pub fn stats(&self) -> [u64; 5] {
         [self.bw(), self.history_peak, self.samples, self.rises, self.cuts]
     }

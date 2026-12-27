@@ -4752,6 +4752,32 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Cold-start delivery samples from a producer that cannot fill even
+    /// one pacing BDP cannot establish a capacity plateau. Check before
+    /// recording the outgoing packet, not on the next asynchronous write.
+    #[cfg(feature = "alloc")]
+    fn lab_auto_startup_supply_limited(&self, seq: TcpSeqNumber, len: usize) -> bool {
+        let Some(b) = self.lab_brutal.as_ref() else { return false; };
+        if !b.auto.as_ref().is_some_and(|a| a.startup())
+            || len == 0 || !self.state.payload_tx()
+            || seq != self.remote_last_seq || self.tx_saved_high.is_some()
+            || !self.can_send() || self.pending_fast_retransmit
+            || self.lab_pending_repair != 0 || self.lab_recovery_end.is_some()
+            || self.lab_mature_in_recovery() || self.lab_board.len != 0
+        { return false; }
+        let pending = self.unsent_bytes();
+        let flight = self.flight_size();
+        // A receive/congestion-window-limited producer is not app limited.
+        if pending >= self.remote_win_len.saturating_sub(flight)
+            || pending >= self.cwnd_remaining()
+        { return false; }
+        let rtt_us = self.rtte.min_sample_us.unwrap_or(u64::from(self.rtte.srtt).saturating_mul(1000));
+        let bdp = (u128::from(b.rate()) * u128::from(rtt_us) / 8_000_000).min(usize::MAX as u128) as usize;
+        // Include all queued new data, not just the current wire segment.
+        // A backlogged pacer/window must still produce eligible samples.
+        flight.saturating_add(pending) < bdp
+    }
+
     fn lab_mature_head(&self) -> bool {
         #[cfg(feature = "alloc")]
         if let Some(m) = self.lab_mature.as_ref() {
@@ -7453,7 +7479,10 @@ impl<'a> Socket<'a> {
             && !is_keep_alive
             && !repr.payload.is_empty()
         {
+            let supply_limited = !is_zero_window_probe
+                && self.lab_auto_startup_supply_limited(repr.seq_number, repr.payload.len());
             if let Some(obs) = self.lab_delivery.as_mut() {
+                if supply_limited { obs.mark_app(); }
                 if is_zero_window_probe {
                     obs.sent_probe(repr.seq_number, repr.payload.len(), cx.now());
                 } else if !obs.sent_train(repr.seq_number, repr.payload.len(), wire_mss, cx.now()) {
@@ -14264,6 +14293,54 @@ mod test {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_cold_start_records_sparse_current_burst_as_app_limited() {
+        let mut s=socket_established_with_buffer_sizes(4096,4096);
+        s.state=State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state=State::Established;
+        s.remote_has_sack=true;
+        s.remote_mss=8;
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.set_lab_tlp(false);
+        s.set_nagle_enabled(false);
+        s.rtte.sample(300);
+        let start=s.local_seq_no;
+        let peer=REMOTE_SEQ+1;
+        send!(s,time 0,TcpRepr{seq_number:peer,ack_number:Some(start),..SEND_TEMPL});
+        s.send_slice(b"aaaaaaaa").unwrap();
+        s.lab_delivery_workload(true);
+        recv(&mut s,Instant::from_millis(100),|r| { assert_eq!(r.unwrap().payload,b"aaaaaaaa"); });
+        send!(s,time 400,TcpRepr{seq_number:peer,ack_number:Some(start+8),..SEND_TEMPL});
+        let sample=s.lab_delivery.as_ref().unwrap().feedback().2.unwrap();
+        assert!(sample.app_limited, "first sparse burst cannot measure the available path capacity");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_cold_start_records_window_limited_data_as_capacity_evidence() {
+        let mut s=socket_established_with_buffer_sizes(4096,4096);
+        s.state=State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state=State::Established;
+        s.remote_has_sack=true;
+        s.remote_mss=8;
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.set_lab_tlp(false);
+        s.set_nagle_enabled(false);
+        s.rtte.sample(300);
+        let start=s.local_seq_no;
+        let peer=REMOTE_SEQ+1;
+        send!(s,time 0,TcpRepr{seq_number:peer,ack_number:Some(start),window_len:8,..SEND_TEMPL});
+        s.send_slice(b"aaaaaaaaBBBBBBBB").unwrap();
+        s.lab_delivery_workload(true);
+        recv(&mut s,Instant::from_millis(100),|r| { assert_eq!(r.unwrap().payload,b"aaaaaaaa"); });
+        send!(s,time 400,TcpRepr{seq_number:peer,ack_number:Some(start+8),..SEND_TEMPL});
+        let sample=s.lab_delivery.as_ref().unwrap().feedback().2.unwrap();
+        assert!(!sample.app_limited, "flow control must not be mistaken for producer idleness");
     }
 
     #[cfg(feature = "alloc")]
