@@ -94,6 +94,21 @@ jobs:
           target_env=${TARGET//-/_}
           echo "CC_$target_env=musl-gcc" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_${target_env^^}_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then
+            # Ubuntu GCC's outlined atomics use glibc's __getauxval via
+            # libgcc. musl needs inline ARMv8 atomics instead.
+            echo "CFLAGS_$target_env=-mno-outline-atomics" >> "$GITHUB_ENV"
+            cat > "$RUNNER_TEMP/atomic-probe.c" <<'EOF'
+          #include <stdatomic.h>
+          #include <stdint.h>
+          int main(void) {
+              _Atomic uint64_t value = 0;
+              return atomic_fetch_add(&value, 1);
+          }
+          EOF
+            musl-gcc -O3 -static -mno-outline-atomics "$RUNNER_TEMP/atomic-probe.c" -o "$RUNNER_TEMP/atomic-probe"
+            "$RUNNER_TEMP/atomic-probe"
+          fi
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: 'v0.16.0'
