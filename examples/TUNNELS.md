@@ -11,7 +11,7 @@
 
 ## 快速开始
 
-在 Linux 构建一次：
+从 [GitHub Releases](https://github.com/zmhawk/qtcp/releases) 下载 Linux amd64 / arm64 的 `qtcp_tunnel`，或自行构建：
 
 ```sh
 cargo build --release --example qtcp_tunnel --features phy-linux-tcp,repair-fec

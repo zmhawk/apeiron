@@ -1,0 +1,191 @@
+name: qtcp Tunnel Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['qtcp-v*']
+    paths:
+      - 'Cargo.toml'
+      - 'build.rs'
+      - 'src/**'
+      - 'crates/**'
+      - 'examples/qtcp_tunnel.rs'
+      - 'examples/tunnel/**'
+      - 'LICENSE-0BSD.txt'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a release (main creates a commit-specific prerelease)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qtcp-tunnel-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  resolve:
+    name: Resolve shared dependency lockfile
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare source and dependencies
+        id: source
+        shell: bash
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup run "$RUST_VERSION" cargo generate-lockfile
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: tunnel-cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build Linux ${{ matrix.arch }} (musl)
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: tunnel-cargo-lock
+      - name: Install Rust and native musl toolchain
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools make gcc binutils
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup default "$RUST_VERSION"
+          target_env=${TARGET//-/_}
+          echo "CC_$target_env=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${target_env^^}_LINKER=musl-gcc" >> "$GITHUB_ENV"
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: 'v0.16.0'
+      - name: Enable compiler cache
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: qtcp-tunnel-${{ matrix.target }}
+          cache-targets: true
+          cache-bin: false
+      - name: Build production tunnel
+        run: rustup run "$RUST_VERSION" cargo build --locked --release --target "$TARGET" --example qtcp_tunnel --features phy-linux-tcp,repair-fec
+      - name: Verify and package
+        shell: bash
+        run: |
+          binary="target/$TARGET/release/examples/qtcp_tunnel"
+          file "$binary"
+          headers=$(readelf -l "$binary")
+          if grep -q 'Requesting program interpreter' <<< "$headers"; then
+            echo "Expected a standalone musl binary" >&2
+            exit 1
+          fi
+          "$binary" --help
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          test "$("$binary" keygen "$tmp/qtcp.key")" = "$("$binary" fingerprint "$tmp/qtcp.key")"
+          package="qtcp_tunnel-linux-$ARCH"
+          mkdir -p "$tmp/$package" dist
+          install -m 755 "$binary" "$tmp/$package/qtcp_tunnel"
+          install -m 644 examples/tunnel/configs/{server,client}.toml LICENSE-0BSD.txt Cargo.lock "$tmp/$package/"
+          printf 'commit=%s\ntarget=%s\n' "$SOURCE_COMMIT" "$TARGET" > "$tmp/$package/BUILDINFO"
+          rustup run "$RUST_VERSION" rustc -vV >> "$tmp/$package/BUILDINFO"
+          tar -C "$tmp" -czf "dist/$package.tar.gz" "$package"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: qtcp-tunnel-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/qtcp-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/qtcp-v')))
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: qtcp-tunnel-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Verify release content and publish
+        shell: bash
+        run: |
+          cd dist
+          files=(qtcp_tunnel-linux-amd64.tar.gz qtcp_tunnel-linux-arm64.tar.gz)
+          sha256sum "${files[@]}" > SHA256SUMS
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+            args=()
+            if [[ "${tag#qtcp-v}" == *-* ]]; then
+              args=(--prerelease --latest=false)
+            fi
+          else
+            tag="qtcp-$SOURCE_COMMIT"
+            args=(--prerelease --latest=false)
+          fi
+          # A release may only refer to the exact commit built by the matrix.
+          encoded_tag=$(jq -nr --arg tag "$tag" '$tag | @uri')
+          if [[ "$GITHUB_REF_TYPE" != tag ]] && ! gh api "repos/$GH_REPO/git/ref/tags/$encoded_tag" >/dev/null 2>&1; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$SOURCE_COMMIT" >/dev/null
+          fi
+          tag_commit=$(gh api "repos/$GH_REPO/commits/$encoded_tag" --jq .sha)
+          test "$tag_commit" = "$SOURCE_COMMIT"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # Never replace an existing version's artifacts on a rerun.
+            existing=$(gh release view "$tag" --json isDraft,assets)
+            jq -e '.isDraft == false and ([.assets[].name] | contains(["qtcp_tunnel-linux-amd64.tar.gz","qtcp_tunnel-linux-arm64.tar.gz","SHA256SUMS"]))' <<< "$existing" >/dev/null
+            echo "Release $tag already exists with all required assets."
+          else
+            gh release create "$tag" "${files[@]}" SHA256SUMS --verify-tag \
+              --title "$tag" --notes "qtcp Tunnel (Linux amd64 / arm64, musl). Source: $SOURCE_COMMIT" "${args[@]}"
+          fi

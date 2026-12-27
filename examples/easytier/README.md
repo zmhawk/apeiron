@@ -1,5 +1,14 @@
 # qtcp + EasyTier（Linux）
 
+## Docker
+
+```bash
+docker run --rm --network host --cap-add NET_ADMIN --cap-add NET_RAW \
+  --device /dev/net/tun \
+  -v /path/to/easytier.toml:/etc/easytier/easytier.toml:ro \
+  ghcr.io/zmhawk/qtcp-easytier:latest
+```
+
 ## 构建
 
 ```bash
