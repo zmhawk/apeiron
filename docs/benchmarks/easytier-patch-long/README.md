@@ -12,4 +12,4 @@
 python3 tools/benchmark/compare.py docs/benchmarks/easytier-patch-long/qtcp.json docs/benchmarks/easytier-patch-long/bbr.json --svg docs/benchmarks/easytier-patch-long/auto-rate-goodput.svg
 ```
 
-组网内 TCP 吞吐受外层与内层拥塞控制、队列和虚拟网卡共同影响，不能作为裸协议性能上限。原始 JSON 还包含尾延迟、资源占用和队列计数。
+无损伤工况下 qtcp 两轮吞吐波动较大。组网内 TCP 吞吐受外层与内层拥塞控制、队列和虚拟网卡共同影响，不能作为裸协议性能上限。原始 JSON 还包含尾延迟、资源占用和队列计数。
