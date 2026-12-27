@@ -77,6 +77,7 @@ pub(super) struct AutoRate {
     starting_peak: u64,
     phase: Phase,
     phase_at: Option<Instant>,
+    last_startup_demand_at: Option<Instant>,
     phase_loss: u64,
     next_round: Option<u64>,
     round: usize,
@@ -104,6 +105,7 @@ impl AutoRate {
             starting_peak: config.historical_bps,
             phase: Phase::Startup,
             phase_at: None,
+            last_startup_demand_at: None,
             phase_loss: 0,
             next_round: None,
             round: 0,
@@ -237,7 +239,18 @@ impl AutoRate {
         if next!=self.phase {self.set_phase(next,now,f.lost);}
 
 
-        let rate = Self::scaled(bw, self.gain(), GAIN_UNIT);
+        // An under-supplied application cannot complete a capacity plateau
+        // round. If it remains under-supplied for a full measured RTT, do
+        // not keep the aggressive Startup gain indefinitely. Preserve the
+        // bandwidth estimate and cold-start floor; resume probing on the
+        // next demand-qualified sample, rather than cutting the estimate.
+        if self.phase == Phase::Startup && !app_limited {
+            self.last_startup_demand_at = Some(now);
+        }
+        let startup_idle = self.phase == Phase::Startup && app_limited
+            && smart_math::one_rtt(now.total_micros(),
+                self.last_startup_demand_at.map(|at| at.total_micros()), self.min_rtt_us);
+        let rate = Self::scaled(bw, if startup_idle { GAIN_UNIT } else { self.gain() }, GAIN_UNIT);
         // Filtering, history, and the phase BDP remain in unique payload
         // units. Convert only the final pacing budget (and payload prior).
         let target=smart_math::target_for_phase(self.wire_cost.gross(rate),self.phase==Phase::Startup,
@@ -378,6 +391,32 @@ mod tests {
         for i in 21..40 { a.observe(Instant::from_millis((i*300+1000) as i64),feedback(i,1_000_000,true,1000)); }
         assert_eq!(a.phase,Phase::Startup);
         assert_eq!(a.stats()[0],20_000_000);
+    }
+    #[test]
+    fn sparse_startup_suspends_only_gain_not_the_path_model_and_resumes_on_demand() {
+        let mut a=auto();
+        a.observe(Instant::ZERO,feedback(0,800_000_000,false,32_000_000));
+        assert_eq!(a.target,2_308_000_000);
+        a.observe(Instant::from_millis(150),feedback(1,20_000_000,true,1_000_000));
+        assert_eq!(a.target,2_308_000_000,"one short gap is not sustained idle");
+        a.observe(Instant::from_millis(300),feedback(2,20_000_000,true,1_000_000));
+        assert_eq!(a.phase,Phase::Startup);
+        assert_eq!(a.bw(),800_000_000);
+        assert_eq!(a.target,800_000_000,"Do not retain startup gain during a continuously sparse RTT");
+        a.observe(Instant::from_millis(600),feedback(3,30_000_000,true,1_000_000));
+        assert_eq!(a.target,800_000_000);
+        a.observe(Instant::from_millis(610),feedback(4,810_000_000,false,32_000_000));
+        assert_eq!(a.target,2_336_850_000);
+        assert_eq!(a.phase,Phase::Startup);
+    }
+    #[test]
+    fn sparse_startup_gain_suspension_preserves_initial_budget() {
+        let mut a=auto();
+        a.observe(Instant::ZERO,feedback(0,2_000_000,false,20_000));
+        a.observe(Instant::from_millis(300),feedback(1,1_000_000,true,10_000));
+        assert_eq!(a.bw(),2_000_000);
+        assert_eq!(a.target,24_000_000);
+        assert_eq!(a.phase,Phase::Startup);
     }
     #[test]
     fn steady_probe_cycles_by_rtt_and_flight_without_a_gain_hurdle() {
