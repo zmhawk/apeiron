@@ -35,7 +35,7 @@ sudo python3 tools/benchmark/tunnel.py --backend linux-bbr --rate auto --bottlen
   --binary target/release/examples/qtcp_stream_bench --output /tmp/bbr-auto.json
 ```
 
-只将相同链路条件、种子、测量窗及真实匹配缓冲区配对；裸协议结果不能与 H2 隧道结果直接比较。相同测试脚本、链路、测量配置、实际匹配缓存与宿主环境允许复用独立内核对照，无需因 qtcp 二进制改变而重测对照。无测试脚本指纹的旧记录通常要求相同来源与二进制；仅对逐项审核过、绑定确切记录与运行器哈希的历史独立对照保留例外。链路拓扑或对照环境变化应重测。默认记录本次 checkout 的 commit，若二进制来自其他 checkout，必须使用 `--source-commit` 指明实际来源，同时存储二进制 SHA256。
+只将相同链路条件、种子、测量窗及真实匹配缓冲区配对。单独的裸协议和隧道基准不能直接混比；下面的分层对照为同条件专门验收。相同测试脚本、链路、测量配置、实际匹配缓存与宿主环境允许复用独立内核对照，无需因 qtcp 二进制改变而重测对照。无测试脚本指纹的旧记录通常要求相同来源与二进制；仅对逐项审核过、绑定确切记录与运行器哈希的历史独立对照保留例外。链路拓扑或对照环境变化应重测。默认记录本次 checkout 的 commit，若二进制来自其他 checkout，必须使用 `--source-commit` 指明实际来源，同时存储二进制 SHA256。
 
 配对汇总（拒绝不同环境、链路条件、卸载设置和实验档混用）。JSON schema 3 增加持续时间与实际缓冲区核验，不允许与旧固定大小/不同缓冲区的实验配对。对于回归检查，请以当前 schema 3 重新建立参考基线。
 
@@ -43,6 +43,26 @@ sudo python3 tools/benchmark/tunnel.py --backend linux-bbr --rate auto --bottlen
 python3 tools/benchmark/compare.py /tmp/qtcp-fixed.json /tmp/brutal-fixed.json --svg /tmp/fixed.svg
 python3 tools/benchmark/compare.py /tmp/qtcp-auto.json /tmp/bbr-auto.json --svg /tmp/auto.svg
 ```
+
+## 裸 Linux BBR 与 qtcp 分层自动探速对照
+
+同一千兆瓶颈、双 veth、300 ms RTT、MTU 1500、真实默认缓冲区、种子与测量窗口；裸协议不加 TLS，TCP/H2 隧道使用默认 TLS 1.3 双向认证。四组分别运行：
+
+```bash
+common=(--rate auto --bottleneck 1000 --topology two-veth \
+  --warmup-seconds 60 --measure-seconds 60)
+sudo python3 tools/benchmark/tunnel.py "${common[@]}" --backend linux-bbr \
+  --binary target/release/examples/qtcp_stream_bench --output /tmp/bbr.json
+sudo python3 tools/benchmark/tunnel.py "${common[@]}" --backend direct-qtcp \
+  --binary target/release/examples/qtcp_stream_bench --output /tmp/qtcp.json
+sudo python3 tools/benchmark/tunnel.py "${common[@]}" --backend tunnel --protocol tcp \
+  --binary target/release/examples/qtcp_tunnel --output /tmp/tcp.json
+sudo python3 tools/benchmark/tunnel.py "${common[@]}" --backend tunnel --protocol h2 \
+  --binary target/release/examples/qtcp_tunnel --output /tmp/h2.json
+python3 tools/benchmark/compare_layers.py /tmp/{bbr,qtcp,tcp,h2}.json --svg /tmp/layers.svg
+````
+
+图表按每个链路条件的两轮实收均值展示；三个 qtcp 入口必须来自同一源码版本，Linux BBR 使用相同容量、系统与测试入口。TCP/H2 隧道的本地转发和 TLS 开销计入有效实收，不把裸协议与隧道视为相同功能。
 
 ## EasyTier 自动探速对照
 
