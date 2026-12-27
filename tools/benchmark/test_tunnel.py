@@ -111,6 +111,8 @@ class PairTests(unittest.TestCase):
         for r in tcp["runs"]:r["comparison_memory_pressure"]=False
         h2=copy.deepcopy(tcp);h2["settings"]["protocol"]="h2"
         rows=compare_layers([k,q,tcp,h2])
+        k["source_commit"]="unchanged-kernel-reference"
+        self.assertEqual(compare_layers([k,q,tcp,h2]),rows)
         self.assertEqual(len(rows),3)
         self.assertTrue(all(len(row["mbps"])==4 for row in rows))
         ET.fromstring(chart(rows,k["settings"]))

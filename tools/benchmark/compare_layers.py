@@ -48,8 +48,11 @@ def compare_layers(results):
                 or item["benchmark_harness_sha256"] != ref["benchmark_harness_sha256"]
                 or any(x[key] != settings[key] for key in COMMON)):
             raise ValueError(f"mismatched benchmark configuration: {label}")
-        if item["source_commit"] != ref["source_commit"]:
-            raise ValueError("measure all four from the same source")
+        # The kernel-only comparator does not execute qtcp. With the same
+        # harness, verified capacities and machine, it may be reused; all
+        # three qtcp profiles must still come from the same source revision.
+        if backend != "linux-bbr" and item["source_commit"] != results[1]["source_commit"]:
+            raise ValueError("qtcp profiles must use the same source revision")
         trials = {(run["case"], run["seed"]): run for run in item["runs"]}
         if len(trials) != len(item["runs"]) or set(trials) != expected:
             raise ValueError(f"missing or duplicate trials: {label}")
