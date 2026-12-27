@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Compare bare Linux BBR with default qtcp and its TCP/H2 TLS tunnels."""
+import argparse
+import json
+import math
+import statistics
+from html import escape
+from pathlib import Path
+
+from compare import device_loss_ok
+from tunnel import verify_duration_result, verify_matched_buffers
+
+PROFILES = (
+    ("linux-bbr", "bare", "Linux BBR"),
+    ("direct-qtcp", "bare", "裸 qtcp"),
+    ("tunnel", "tcp", "qtcp TCP+TLS"),
+    ("tunnel", "h2", "qtcp H2+mTLS"),
+)
+COMMON = ("topology", "rtt_ms", "link_mtu", "bottleneck_mbps", "measurement",
+          "warmup_seconds", "measure_seconds", "matched_buffers", "cases", "seeds", "diagnostics")
+
+
+def compare_layers(results):
+    if len(results) != len(PROFILES):
+        raise ValueError("four profiles required")
+    ref = results[0]
+    settings = ref["settings"]
+    if (settings["rate_mbps"] != "auto" or settings["measurement"] != "duration"
+            or len(settings["seeds"]) < 2 or not settings["cases"]):
+        raise ValueError("default auto mode and paired duration trials required")
+    expected = {(case, seed) for case in settings["cases"] for seed in settings["seeds"]}
+    buffers = settings["matched_buffers"]
+    if buffers["linux_accounting_factor"] != 2:
+        raise ValueError("kernel buffer normalization differs")
+    profiles = []
+    for (backend, protocol, label), item in zip(PROFILES, results):
+        x = item["settings"]
+        if (not item.get("complete") or item["schema"] != 3
+                or (x["backend"], x["protocol"]) != (backend, protocol)
+                or x["rate_mbps"] != "auto" or x.get("native_gso")
+                or x["native_gso_policy"] != ("kernel" if backend == "linux-bbr" else "auto")):
+            raise ValueError(f"incorrect profile: {label}")
+        expected_tls = "TLS 1.3 mutually pinned raw public key" if backend=="tunnel" else "none"
+        if x.get("tls") != expected_tls:
+            raise ValueError(f"unexpected TLS configuration: {label}")
+        if (item["environment"] != ref["environment"]
+                or not ref.get("benchmark_harness_sha256")
+                or item["benchmark_harness_sha256"] != ref["benchmark_harness_sha256"]
+                or any(x[key] != settings[key] for key in COMMON)):
+            raise ValueError(f"mismatched benchmark configuration: {label}")
+        if item["source_commit"] != ref["source_commit"]:
+            raise ValueError("measure all four from the same source")
+        trials = {(run["case"], run["seed"]): run for run in item["runs"]}
+        if len(trials) != len(item["runs"]) or set(trials) != expected:
+            raise ValueError(f"missing or duplicate trials: {label}")
+        for key, run in trials.items():
+            if (not device_loss_ok(run) or not run.get("matched_buffers_verified")
+                    or (backend in ("linux-bbr","tunnel") and run.get("comparison_memory_pressure",True))):
+                raise ValueError(f"invalid lab or buffers: {label} {key}")
+            verify_matched_buffers(run,buffers["tx_bytes"],buffers["rx_bytes"])
+            verify_duration_result(run,settings["warmup_seconds"],settings["measure_seconds"])
+            if backend != "linux-bbr" and not run["native_gso_trains"]["tx"]:
+                raise ValueError(f"default Native GSO not observed: {label} {key}")
+            if profiles:
+                original=profiles[0][key]
+                for field in ("loss_percent","jitter_ms","reorder_percent","netdev_offloads"):
+                    if original[field]!=run[field]:
+                        raise ValueError(f"unmatched {field}: {label} {key}")
+        profiles.append(trials)
+    return [
+        {"case":case,"mbps":[statistics.mean(p[case,seed]["body"]["mbps"] for seed in settings["seeds"]) for p in profiles]}
+        for case in settings["cases"]
+    ]
+
+
+def chart(rows, settings):
+    title = "自动探速：裸协议与 qtcp 隧道"
+    palette = ("#777b84", "#1760b0", "#b97813", "#8762ad")
+    labels = {"clean":("无损伤",""), "loss":("10% 丢包",""), "harsh":("10% 丢包","5 ms 抖动 · 1% 乱序")}
+    unit = 125
+    scale = math.ceil(max(settings["bottleneck_mbps"],*(max(r["mbps"]) for r in rows))/unit)*unit
+    height = 152 + len(rows)*115
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="930" height="{height}" viewBox="0 0 930 {height}" role="img" aria-labelledby="title desc">',
+           f'<title id="title">{title}</title><desc id="desc">有效实收吞吐，各方案按相同链路条件的两轮均值。</desc>',
+           f'<rect x="0.5" y="0.5" width="929" height="{height-1}" rx="12" fill="#fff" stroke="#d3dbe6"/>',
+           '<g font-family="system-ui,-apple-system,BlinkMacSystemFont,PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif">']
+    def txt(x,y,value,size=14,weight=400,anchor="start",color="#243248"):
+        out.append(f'<text x="{x:.2f}" y="{y:.2f}" font-size="{size}" fill="{color}" font-weight="{weight}" text-anchor="{anchor}">{escape(str(value))}</text>')
+    def rect(x,y,w,h,color):
+        out.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" rx="2" fill="{color}"/>')
+    txt(24,35,title,23,700)
+    txt(24,60,f'{settings["bottleneck_mbps"]} Mbps · RTT {settings["rtt_ms"]} ms · 预热 {settings["warmup_seconds"]:g}s + 测量 {settings["measure_seconds"]:g}s',13,color="#5c677a")
+    for i,((_,_,label),color) in enumerate(zip(PROFILES,palette)):
+        x=24+i*218
+        rect(x,79,15,12,color);txt(x+23,90,label,14,600)
+    for tick in range(0,scale+1,unit):
+        x=200+610*tick/scale
+        out.append(f'<line x1="{x:.2f}" y1="110" x2="{x:.2f}" y2="{height-47}" stroke="#d6dee9"/>')
+        txt(x,height-24,tick,12,anchor="middle",color="#5c677a")
+    for i,row in enumerate(rows):
+        y=116+115*i
+        first,second=labels[row["case"]]
+        txt(24,y+42 if second else y+50,first,15,600)
+        if second:txt(24,y+61,second,12,color="#5c677a")
+        for j,(value,color) in enumerate(zip(row["mbps"],palette)):
+            width=610*value/scale
+            rect(200,y+24*j,width,20,color)
+            txt(208+width,y+15+24*j,f"{value:.1f}",14,600)
+        if i<len(rows)-1:out.append(f'<line x1="24" x2="906" y1="{y+105}" y2="{y+105}" stroke="#e9edf3"/>')
+    txt(906,height-24,"实收 Mbps",12,anchor="end",color="#5c677a")
+    return "\n".join(out+["</g>","</svg>",""])
+
+
+if __name__ == "__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    for arg in ("bbr","qtcp","tcp","h2"):
+        p.add_argument(arg,type=Path)
+    p.add_argument("--svg",type=Path)
+    args=p.parse_args()
+    results=[json.loads(path.read_text()) for path in (args.bbr,args.qtcp,args.tcp,args.h2)]
+    rows=compare_layers(results)
+    if args.svg:args.svg.write_text(chart(rows,results[0]["settings"]))
+    print(json.dumps(rows,indent=2))

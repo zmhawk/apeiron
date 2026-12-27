@@ -14,6 +14,13 @@ from tunnel import easytier_configs, configs, fixture, quantile, reference_check
 
 
 class BenchmarkProfileTests(unittest.TestCase):
+    def test_buffers_log_requires_actual_consistent_capacities(self):
+        from tunnel import qtcp_buffer_log
+        line='QTCP_BUFFERS {"tx_bytes": 128, "rx_bytes": 256}'
+        self.assertEqual(qtcp_buffer_log(line+"\n"+line),{"tx_bytes":128,"rx_bytes":256})
+        with self.assertRaises(RuntimeError):qtcp_buffer_log("missing")
+        with self.assertRaises(RuntimeError):qtcp_buffer_log(line+"\n"+line.replace("256","512"))
+
     def test_production_profile_inherits_real_tunnel_defaults(self):
         with tempfile.TemporaryDirectory() as path:
             work = Path(path)
@@ -84,6 +91,34 @@ class BenchmarkProfileTests(unittest.TestCase):
 
 
 class PairTests(unittest.TestCase):
+    def test_layered_comparison_rejects_mismatched_capacity_and_environment(self):
+        import json
+        import xml.etree.ElementTree as ET
+        from compare_layers import compare_layers, chart
+        base=Path(__file__).resolve().parents[2]/"docs"/"benchmarks"
+        k=json.loads((base/"2026-12-26-linux-bbr-auto.json").read_text())
+        q=json.loads((base/"fec-send-cohort"/"fixed.json").read_text())
+        # Test fixtures only: align metadata without using these historical
+        # measurements as published layer comparison numbers.
+        k["settings"]["native_gso_policy"]="kernel"
+        k["benchmark_harness_sha256"]="test"
+        q["source_commit"]=k["source_commit"]
+        q["benchmark_harness_sha256"]="test"
+        q["environment"]=k["environment"]
+        q["settings"].update(rate_mbps="auto",bottleneck_mbps=1000)
+        tcp=copy.deepcopy(q)
+        tcp["settings"].update(backend="tunnel",protocol="tcp",tls="TLS 1.3 mutually pinned raw public key")
+        for r in tcp["runs"]:r["comparison_memory_pressure"]=False
+        h2=copy.deepcopy(tcp);h2["settings"]["protocol"]="h2"
+        rows=compare_layers([k,q,tcp,h2])
+        self.assertEqual(len(rows),3)
+        self.assertTrue(all(len(row["mbps"])==4 for row in rows))
+        ET.fromstring(chart(rows,k["settings"]))
+        h2["runs"][0]["qtcp_buffers"]["tx"]["tx_bytes"]+=1
+        with self.assertRaises(RuntimeError):compare_layers([k,q,tcp,h2])
+        h2=copy.deepcopy(tcp);h2["settings"]["protocol"]="h2";h2["environment"]["logical_cpus"]=4
+        with self.assertRaises(ValueError):compare_layers([k,q,tcp,h2])
+
     def test_reference_provenance_reuses_unchanged_runner_across_qtcp_versions(self):
         from compare import compatible_reference_provenance
         old={"source_commit":"old","binary_sha256":"old-bin"}

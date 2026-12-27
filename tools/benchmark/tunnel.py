@@ -466,6 +466,13 @@ def verify_matched_buffers(result,tx_bytes,rx_bytes):
     result["matched_buffers_verified"]=True
 
 
+def qtcp_buffer_log(log):
+    records=[json.loads(line.split(" ",1)[1]) for line in log.splitlines() if line.startswith("QTCP_BUFFERS ")]
+    if not records or any(record!=records[0] for record in records):
+        raise RuntimeError("missing or inconsistent actual qtcp socket capacities")
+    return records[0]
+
+
 def direct_configs(work,args):
     common=f'[defaults]\nfec_key = "{secrets.token_hex(32)}"\n'
     if args.rate!="auto":common+=f"rate_mbps = {args.rate}\n"
@@ -803,9 +810,8 @@ def run_case(args, case, seed):
                 result["kernel_tx_buffers_initial"],result["kernel_tx_buffers"]=buffers[0],buffers[-1]
                 result["tx_socket_buffer_initial_bytes"],result["tx_socket_buffer_bytes"]=buffers[0]["tx_accounted_bytes"],buffers[-1]["tx_accounted_bytes"]
                 if args.backend=="tcp-brutal": result["tcp_brutal_version"]="2.0.2"
-            if args.backend=="direct-qtcp":
-                result["qtcp_buffers"]={role:next(json.loads(line.split(" ",1)[1]) for line in log.splitlines() if line.startswith("QTCP_BUFFERS "))
-                                        for role,log in zip(("tx","rx"),logs)}
+            if args.backend in ("direct-qtcp","tunnel"):
+                result["qtcp_buffers"]={role:qtcp_buffer_log(log) for role,log in zip(("tx","rx"),logs)}
             if args.backend in ET_BACKENDS:
                 result["et_virtual_mtu"]=et_mtu
                 result["et_virtual_links"]=et_links
@@ -822,15 +828,14 @@ def run_case(args, case, seed):
                 if args.backend=="et-qtcp":
                     if "qtcp accepted authenticated EasyTier peer" not in logs[0] or "qtcp connected authenticated EasyTier peer" not in logs[1]:
                         raise RuntimeError("EasyTier qtcp peer admission not observed")
-                    result["qtcp_buffers"]={role:next(json.loads(line.split(" ",1)[1]) for line in log.splitlines() if line.startswith("QTCP_BUFFERS "))
-                                            for role,log in zip(("tx","rx"),logs)}
+                    result["qtcp_buffers"]={role:qtcp_buffer_log(log) for role,log in zip(("tx","rx"),logs)}
                     verify_matched_buffers(result,txb,rxb)
                 else:
                     result["et_tcp_initial"]=et_initial
                     result["et_tcp_final"]=[et_kernel_state(ns,et_cc,txb,rxb) for ns in (R,L)]
                     result["et_tcp_cc"]=et_cc
                 result["matched_buffers_verified"]=True
-            elif args.backend!="tunnel":
+            else:
                 verify_matched_buffers(result,args.matched_buffers["tx_bytes"],args.matched_buffers["rx_bytes"])
             if args.backend=="tunnel" and "authenticated qtcp client [benchmark]" not in logs[0]:
                 raise RuntimeError("mutual-authentication not observed")
@@ -854,7 +859,7 @@ def run_case(args, case, seed):
                 if stats is None:raise RuntimeError(f"ip link statistics unavailable: {role}")
                 links[role]={direction:{field:int(stats[direction].get(field,0)) for field in ("bytes","packets","errors","dropped")}
                              for direction in ("rx","tx")}
-            if args.backend in ("linux-bbr","tcp-brutal",*ET_BACKENDS):
+            if args.backend in ("tunnel","linux-bbr","tcp-brutal",*ET_BACKENDS):
                 names=("TcpExtTCPMemoryPressures","TcpExtTCPMemoryPressuresChrono","TcpExtTCPAbortOnMemory",
                        "TcpExtTCPRcvCollapsed","TcpExtTCPRcvQDrop","TcpExtTCPBacklogDrop","TcpExtTCPZeroWindowDrop")
                 result["kernel_tcp_counters"]={}
@@ -980,14 +985,12 @@ def main():
         raise ValueError("invalid benchmark parameters")
     if not args.binary:
         raise ValueError("--binary required: qtcp_tunnel, qtcp-easytier, or qtcp_stream_bench matching the backend")
-    if args.backend!="tunnel":
-        # Read the exact library defaults from the same compiled qtcp binary
-        # instead of copying them into the harness. Kernel peer nominal buffer
-        # requests are identical to the qtcp endpoint payload capacities.
-        args.matched_buffers=json.loads(cmd(args.binary,"--print-default-buffers",capture=True))
-        for field in ("tx_bytes","rx_bytes"):
-            n=args.matched_buffers[field]
-            if not isinstance(n,int) or not 0<n<2**30:raise ValueError("invalid qtcp default buffer capacity")
+    # Read exact compiled defaults for both bare and tunnel endpoints.
+    # Kernel peer nominal requests use the same qtcp capacities.
+    args.matched_buffers=json.loads(cmd(args.binary,"--print-default-buffers",capture=True))
+    for field in ("tx_bytes","rx_bytes"):
+        n=args.matched_buffers[field]
+        if not isinstance(n,int) or not 0<n<2**30:raise ValueError("invalid qtcp default buffer capacity")
     if args.backend in ET_BACKENDS:
         args.easytier_patch_sha256=cmd(args.binary,"--print-easytier-patch-sha256",capture=True).strip()
         if not re.fullmatch(r"[0-9a-f]{64}",args.easytier_patch_sha256):
@@ -1051,8 +1054,8 @@ def main():
     settings.update(measurement="duration" if args.size_mib is None else "fixed-size")
     if args.size_mib is None:
         settings.update(warmup_seconds=args.warmup_seconds,measure_seconds=args.measure_seconds)
+    settings["matched_buffers"]={**args.matched_buffers,"linux_accounting_factor":2}
     if args.backend!="tunnel":
-        settings["matched_buffers"]={**args.matched_buffers,"linux_accounting_factor":2}
         settings["tuning"]="production defaults" if args.backend=="direct-qtcp" else "matched qtcp default nominal buffers; Linux double accounting; TCP_NODELAY; requested CC"
     if args.backend in ET_BACKENDS:
         settings.update(protocol="EasyTier virtual IPv4 TCP",tls="EasyTier secure mode and encryption",

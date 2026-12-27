@@ -187,6 +187,11 @@ impl Tuning {
 
     pub fn socket(self) -> Socket<'static> {
         let mut s = Socket::new_hosted(self.buffers);
+        // Report the capacities of the actual allocated sockets when
+        // transport diagnostics are enabled (not merely config requests).
+        if std::env::var("QTCP_TX_STATS").as_deref() == Ok("1") {
+            eprintln!("QTCP_BUFFERS {{\"tx_bytes\":{},\"rx_bytes\":{}}}", s.send_capacity(), s.recv_capacity());
+        }
         let brutal = self.brutal;
         #[cfg(feature = "repair-fec-experiment")]
         let production_fec = self.configured_fec();
