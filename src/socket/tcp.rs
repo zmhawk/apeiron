@@ -5744,8 +5744,8 @@ impl<'a> Socket<'a> {
                     // unique sent = uniquely delivered + outstanding unique bytes.
                     // The pacer counter includes all charged data/repair/parity
                     // wire bytes even when they do not consume sequence space.
-                    auto.observe_wire_cost(cx.now(), delivered.saturating_add(sampled_flight),
-                        self.lab_pacer.wire_bytes, auto_rtt, self.remote_mss);
+                    auto.observe_path(cx.now(), delivered.saturating_add(sampled_flight),
+                        self.lab_pacer.wire_bytes, auto_rtt, self.remote_mss, m.model_rtt().unwrap_or(0), m.declared_loss_bytes);
                     if let Some(sample) = sample {
                         auto.observe(cx.now(), lab_brutal_auto::Feedback {
                             delivered, sample, prior_flight, flight, transport_rtt_us: auto_rtt,

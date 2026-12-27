@@ -23,15 +23,27 @@ pub(super) struct WireCost {
     slot: usize,
     unique: u64,
     wire: u64,
+    congested_interval: bool,
+    previous_congested_interval: bool,
 }
 
 impl WireCost {
     pub(super) fn observe(&mut self, at: i64, unique: u64, wire: u64, rtt_us: u64, mss: usize) {
+        self.observe_qualified(at,unique,wire,rtt_us,mss,false);
+    }
+
+    fn observe_qualified(&mut self, at:i64, unique:u64, wire:u64, rtt_us:u64, mss:usize, queue_pressure:bool) {
         let (then, u0, w0) = *self.baseline.get_or_insert((at,0,0));
         if at < then || unique < u0 || wire < w0 { return; }
+        self.congested_interval |= queue_pressure;
         if (at as i128 - then as i128) < i128::from(rtt_us.max(1_000_000)) { return; }
         self.baseline=Some((at,unique,wire));
         let (u,w)=(unique-u0,wire-w0);
+        let congested=core::mem::take(&mut self.congested_interval);
+        // Loss repair generated during a congested interval can extend well
+        // into the next interval after RTT has returned to normal.
+        let previous=core::mem::replace(&mut self.previous_congested_interval,congested);
+        if congested || previous { return; }
         // A repair-only or tiny tail window is not a representative cost
         // per new byte. Hold the previous measured ratio, never inflate
         // the estimate by dividing a long repair-only burst by near zero.
@@ -173,8 +185,23 @@ impl AutoRate {
         smart_math::scaled(value,multiplier,divisor)
     }
 
-    pub(super) fn observe_wire_cost(&mut self, now: Instant, unique: u64, wire: u64, rtt_us: u64, mss: usize) {
-        self.wire_cost.observe(now.total_micros(),unique,wire,rtt_us,mss);
+    #[cfg(test)]
+    fn observe_wire_cost(&mut self, now: Instant, unique: u64, wire: u64, rtt_us: u64, mss: usize) {
+        self.observe_path(now, unique, wire, rtt_us, mss, 0, 0);
+    }
+
+    pub(super) fn observe_path(&mut self, now:Instant, unique:u64, wire:u64, min_rtt:u64, mss:usize, rack_rtt:u64, lost:u64) {
+        // A delayed repair backlog is not evidence of greater bottleneck capacity.
+        // Use the independent smoothed RACK RTT and a quarter-RTT queue allowance.
+        let pressure=min_rtt!=0 && rack_rtt>min_rtt.saturating_add((min_rtt/4).max(5_000));
+        self.wire_cost.observe_qualified(now.total_micros(),unique,wire,min_rtt,mss,pressure);
+        if pressure && self.bw()!=0 && matches!(self.phase,Phase::Startup | Phase::ProbeBw(0)) {
+            let phase=if self.phase==Phase::Startup {Phase::Drain} else {Phase::ProbeBw(1)};
+            self.set_phase(phase,now,lost);
+            let target=self.wire_cost.gross(Self::scaled(self.bw(),self.gain(),GAIN_UNIT)).max(self.config.floor);
+            smart_math::commit_target(&mut self.target,&mut self.rises,&mut self.cuts,target);
+        }
+
     }
 
     pub(super) fn wire_cost_stats(&self)->[u64;2] {
@@ -321,6 +348,54 @@ mod tests {
         c.observe(3_000_000,1_600_000,2_040_000,300_000,1400);
         assert_eq!((c.unique,c.wire),(1_600_000,1_840_000));
         assert_eq!(c.gross(800_000_000),920_000_000);
+    }
+
+    #[test]
+    fn congested_and_post_congestion_cost_intervals_are_not_capacity_evidence() {
+        let mut c=WireCost::default();
+        c.observe_qualified(0,0,0,300_000,1400,false);
+        c.observe_qualified(1_000_000,1_000_000,1_200_000,300_000,1400,false);
+        assert_eq!(c.gross(1_000_000_000),1_200_000_000);
+        // Pressure during the interval, not merely on its final ACK.
+        c.observe_qualified(1_500_000,1_200_000,2_000_000,300_000,1400,true);
+        c.observe_qualified(2_000_000,2_000_000,4_200_000,300_000,1400,false);
+        c.observe_qualified(3_000_000,3_000_000,7_200_000,300_000,1400,false);
+        assert_eq!(c.gross(1_000_000_000),1_200_000_000);
+        // The discarded intervals still advance counters; only fresh
+        // uncongested transmission overhead enters the next estimate.
+        c.observe_qualified(4_000_000,4_000_000,8_600_000,300_000,1400,false);
+        assert_eq!(c.gross(1_000_000_000),1_300_000_000);
+    }
+
+    #[test]
+    fn queue_pressure_ends_growth_without_waiting_for_another_delivery_sample() {
+        let mut a=auto();
+        let now=Instant::from_millis(1000);
+        a.observe(now,feedback(0,100_000_000,false,10_000_000));
+        assert_eq!(a.phase,Phase::Startup);
+        let growing=a.target;
+        // A 5ms jitter is not the quarter-RTT queue allowance.
+        a.observe_path(now,100_000,110_000,300_000,1400,305_000,0);
+        assert_eq!(a.target,growing);
+        a.observe_path(now,100_000,110_000,300_000,1400,500_000,0);
+        assert_eq!(a.phase,Phase::Drain);
+        assert!(a.target<growing);
+        a.set_phase(Phase::ProbeBw(0),now,0);
+        a.target=growing;
+        a.observe_path(now,100_000,110_000,300_000,1400,500_000,1);
+        assert_eq!(a.phase,Phase::ProbeBw(1));
+        assert!(a.target<growing);
+    }
+
+    #[test]
+    fn absent_or_small_rtt_change_does_not_end_startup() {
+        let mut a=auto();
+        let now=Instant::from_millis(1000);
+        a.observe(now,feedback(0,100_000_000,false,10_000_000));
+        for (baseline,rtt) in [(0,900_000),(300_000,0),(1_000,5_000),(300_000,375_000)] {
+            a.observe_path(now,100_000,110_000,baseline,1400,rtt,0);
+            assert_eq!(a.phase,Phase::Startup);
+        }
     }
 
     #[test]
