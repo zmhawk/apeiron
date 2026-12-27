@@ -20,6 +20,39 @@ COMMON = ("topology", "rtt_ms", "link_mtu", "bottleneck_mbps", "measurement",
           "warmup_seconds", "measure_seconds", "matched_buffers", "cases", "seeds", "diagnostics")
 
 
+def combine_trials(records, cases=("clean", "loss", "harsh"), seeds=(9271, 9272)):
+    """Combine sequential single-trial records of one unchanged profile."""
+    if not records:
+        raise ValueError("no trial records")
+    common = records[0]
+    settings = {k: v for k, v in common["settings"].items() if k not in ("cases", "seeds")}
+    identity = ("schema", "source_commit", "binary_sha256", "benchmark_harness_sha256", "environment")
+    trials = {}
+    for item in records:
+        if (not item.get("complete") or any(item[key] != common[key] for key in identity)
+                or {k:v for k,v in item["settings"].items() if k not in ("cases","seeds")} != settings):
+            raise ValueError("incomplete or unmatched trial record")
+        declared={(case,seed) for case in item["settings"]["cases"] for seed in item["settings"]["seeds"]}
+        actual={(r["case"],r["seed"]) for r in item["runs"]}
+        if actual != declared or len(actual)!=len(item["runs"]):
+            raise ValueError("declared and actual trial set differ")
+        for r in item["runs"]:
+            key=(r["case"],r["seed"])
+            if key in trials or r["verification"]!="exact":
+                raise ValueError("duplicate or unverified trial")
+            trials[key]=r
+    if set(trials)!={(case,seed) for case in cases for seed in seeds}:
+        raise ValueError("missing expected trials")
+    runs=[trials[case,seed] for case in cases for seed in seeds]
+    result={key:common[key] for key in identity}
+    result.update(settings={**settings,"cases":list(cases),"seeds":list(seeds)},runs=runs,complete=True)
+    result["summary"]={case:{
+        key:statistics.mean(r["body"]["mbps"] if key=="body_mbps" else r[key]
+                            for r in runs if r["case"]==case)
+        for key in ("body_mbps","p999_delivery_gap_ms","max_delivery_gap_ms")} for case in cases}
+    return result
+
+
 def compare_layers(results):
     if len(results) != len(PROFILES):
         raise ValueError("four profiles required")
@@ -116,11 +149,22 @@ def chart(rows, settings):
 
 if __name__ == "__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    for arg in ("bbr","qtcp","tcp","h2"):
-        p.add_argument(arg,type=Path)
+    p.add_argument("results",type=Path,nargs="*",help="four combined profiles in order BBR, qtcp, TCP, H2")
+    p.add_argument("--trials-dir",type=Path,help="directory of sequential layered-bbr26-*.json records")
+    p.add_argument("--output-dir",type=Path,help="write four validated combined JSON records")
     p.add_argument("--svg",type=Path)
     args=p.parse_args()
-    results=[json.loads(path.read_text()) for path in (args.bbr,args.qtcp,args.tcp,args.h2)]
+    labels=("bbr","qtcp","tcp","h2")
+    if args.trials_dir is not None:
+        if args.results:p.error("use either combined profiles or --trials-dir")
+        results=[combine_trials([json.loads(path.read_text()) for path in sorted(args.trials_dir.glob(f"layered-bbr26-{mode}-*.json"))]) for mode in labels]
+    else:
+        if len(args.results)!=4:p.error("provide four combined profile files or --trials-dir")
+        results=[json.loads(path.read_text()) for path in args.results]
     rows=compare_layers(results)
+    if args.output_dir:
+        args.output_dir.mkdir(parents=True,exist_ok=True)
+        for label,result in zip(labels,results):
+            (args.output_dir/f"{label}.json").write_text(json.dumps(result,indent=2)+"\n")
     if args.svg:args.svg.write_text(chart(rows,results[0]["settings"]))
     print(json.dumps(rows,indent=2))

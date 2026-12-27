@@ -99,6 +99,24 @@ class BenchmarkProfileTests(unittest.TestCase):
 
 
 class PairTests(unittest.TestCase):
+    def test_combined_trials_require_unique_complete_same_source(self):
+        from compare_layers import combine_trials
+        import json
+        base=Path(__file__).resolve().parents[2]/"docs"/"benchmarks"/"fec-send-cohort"/"fixed.json"
+        data=json.loads(base.read_text())
+        pieces=[]
+        for r in data["runs"]:
+            part=copy.deepcopy(data)
+            part["settings"].update(cases=[r["case"]],seeds=[r["seed"]])
+            part["runs"]=[r]
+            pieces.append(part)
+        merged=combine_trials(pieces)
+        self.assertEqual(merged["summary"],data["summary"])
+        with self.assertRaises(ValueError): combine_trials(pieces[:-1])
+        with self.assertRaises(ValueError): combine_trials(pieces+[pieces[0]])
+        pieces[0]["binary_sha256"]="different"
+        with self.assertRaises(ValueError): combine_trials(pieces)
+
     def test_layered_comparison_rejects_mismatched_capacity_and_environment(self):
         import json
         import xml.etree.ElementTree as ET
