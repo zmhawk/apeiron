@@ -14,6 +14,14 @@ from tunnel import easytier_configs, configs, fixture, quantile, reference_check
 
 
 class BenchmarkProfileTests(unittest.TestCase):
+    def test_wire_packet_validation_accounts_for_ethernet_header(self):
+        from tunnel import verify_wire_packets
+        verify_wire_packets({"packets":10000,"bytes":1514*10000,"drops":1000},11002)
+        with self.assertRaises(RuntimeError):
+            verify_wire_packets({"packets":10000,"bytes":1515*10000,"drops":1000},11002)
+        with self.assertRaises(RuntimeError):
+            verify_wire_packets({"packets":10000,"bytes":1514*10000,"drops":1000},22000)
+
     def test_buffers_log_requires_actual_consistent_capacities(self):
         from tunnel import qtcp_buffer_log
         line='QTCP_BUFFERS {"tx_bytes": 128, "rx_bytes": 256}'

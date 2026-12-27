@@ -631,6 +631,21 @@ def rx_drops(log):
     return max((int(v) for v in re.findall(r"rx_queue=Ok\(Some\(LinuxPacketRxQueueStats \{[^}]*dropped: (\d+)", log)), default=0)
 
 
+def verify_wire_packets(wire, ingress_packets, link_mtu=1500):
+    # The isolated veth is untagged Ethernet. qdisc byte accounting
+    # includes the 14-byte Ethernet header, whereas MTU is IP-layer.
+    # Full-size 1500-byte kernel TCP packets therefore report 1514 bytes.
+    packets=wire["packets"]
+    offered=packets+wire["drops"]
+    if packets and wire["bytes"] > packets*(link_mtu+14):
+        raise RuntimeError("impairment appears to operate on aggregated Ethernet frames")
+    # The router receives one packet per modeled wire packet. Allow
+    # unrelated final ARP/control frames and tiny snapshot skew, but not
+    # GRO/GSO aggregates being counted as a single impaired packet.
+    if abs(offered-ingress_packets)>max(10,ingress_packets*.001):
+        raise RuntimeError("impairment and router ingress packet counts differ")
+
+
 def run_case(args, case, seed):
     loss, jitter, reorder = CASES[case]
     token = secrets.token_hex(3)
@@ -884,8 +899,7 @@ def run_case(args, case, seed):
                 tolerance=max(0.35,100*5*math.sqrt((loss/100)*(1-loss/100)/offered))
                 if abs(result["observed_forward_drop_percent"]-loss)>tolerance:
                     raise RuntimeError("observed wire loss does not match configured packet loss")
-                if result["observed_forward_mean_packet_bytes"]>1500:
-                    raise RuntimeError("impairment appears to operate on aggregated packets")
+                verify_wire_packets(wire,links["router2_ingress"]["rx"]["packets"])
             return result
         except BaseException:
             for name in ("result","server","client","backend"):
