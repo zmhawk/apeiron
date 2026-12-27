@@ -4763,8 +4763,14 @@ impl<'a> Socket<'a> {
             || seq != self.remote_last_seq || self.tx_saved_high.is_some()
             || !self.can_send() || self.pending_fast_retransmit
             || self.lab_pending_repair != 0 || self.lab_recovery_end.is_some()
-            || self.lab_mature_in_recovery() || self.lab_board.len != 0
+            || ((self.lab_mature_in_recovery() || self.lab_board.len != 0)
+                && !self.lab_mature_head())
         { return false; }
+        // The exact SACK journal permits original sends while a gap is
+        // awaiting RACK or its repair is in flight. That is not evidence
+        // that the offered load filled the pacing budget. Retain the full
+        // cumulative flight below as a conservative upper bound, and still
+        // reject every window-blocked, legacy-replay or repair-only send.
         let pending = self.unsent_bytes();
         let flight = self.flight_size();
         // A receive/congestion-window-limited producer is not app limited.
@@ -14317,6 +14323,38 @@ mod test {
         send!(s,time 400,TcpRepr{seq_number:peer,ack_number:Some(start+8),..SEND_TEMPL});
         let sample=s.lab_delivery.as_ref().unwrap().feedback().2.unwrap();
         assert!(sample.app_limited, "first sparse burst cannot measure the available path capacity");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn smart_brutal_cold_start_sparse_supply_with_sack_hole_is_not_capacity_evidence() {
+        let mut s=socket_established_with_buffer_sizes(64,4096);
+        s.state=State::Closed;
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        s.state=State::Established;
+        s.remote_has_sack=true;
+        s.remote_mss=8;
+        s.set_lab_pacing(LabPacing::Disabled);
+        s.set_lab_tlp(false);
+        s.set_nagle_enabled(false);
+        s.rtte.sample(300);
+        let start=s.local_seq_no;
+        let peer=REMOTE_SEQ+1;
+        send!(s,time 0,TcpRepr{seq_number:peer,ack_number:Some(start),..SEND_TEMPL});
+        s.send_slice(b"aaaaaaaaBBBBBBBBcccccccc").unwrap();
+        let wire=|n:usize|(start+n).0 as u32;
+        for i in 0..2 {
+            recv(&mut s,Instant::from_millis(100+i),|r| { assert_eq!(r.unwrap().seq_number,start+i as usize*8); });
+        }
+        // B arrived out of order; A is still an ordinary unresolved hole.
+        send!(s,time 402,TcpRepr{seq_number:peer,ack_number:Some(start),
+            sack_ranges:[Some((wire(8),wire(16))),None,None],..SEND_TEMPL});
+        assert!(s.lab_board.len!=0);
+        assert!(s.lab_mature_head());
+        assert!(!s.lab_mature.as_ref().unwrap().has_loss());
+        assert!(s.can_send() && s.cwnd_remaining()>8 && s.remote_win_len>s.flight_size()+8);
+        assert!(s.lab_auto_startup_supply_limited(start+16,8),
+            "one SACK hole is not proof of a backlogged pacing BDP");
     }
 
     #[cfg(feature = "alloc")]
