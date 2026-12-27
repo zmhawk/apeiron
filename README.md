@@ -57,17 +57,17 @@ qtcp 使用生产默认调优，对照采用相同缓冲区容量。每个工况
 
 ### EasyTier 自动探速：qtcp 与 Linux BBR
 
-同一 EasyTier 构建与安全模式，仅切换外层传输，内层 TCP 使用 CUBIC。1 Gbps 正向瓶颈，300 ms RTT，MTU 1500（虚拟网卡 MTU 1352）；2 vCPU i3-8100，发送 128 MiB / 接收 256 MiB 名义缓冲区一致。60 秒预热 + 60 秒测量。
+同一 EasyTier 构建与安全模式，仅切换外层传输，内层 TCP 使用 BBR。1 Gbps 正向瓶颈，300 ms RTT，MTU 1500（虚拟网卡 MTU 1352）；2 vCPU i3-8100，发送 128 MiB / 接收 256 MiB 名义缓冲区一致。60 秒预热 + 60 秒测量。
 
-![EasyTier 自动探速实收吞吐对照](docs/benchmarks/easytier-patch-long/auto-rate-goodput.svg)
+![EasyTier 自动探速实收吞吐对照](docs/benchmarks/easytier-inner-bbr/auto-rate-goodput.svg)
 
 | 链路条件 | qtcp (Mbps) | Linux BBR (Mbps) |
 | --- | ---: | ---: |
-| 无损伤 | 574.7 | 40.2 |
-| 10% 丢包 | 380.6 | 12.4 |
-| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 321.8 | 12.0 |
+| 无损伤 | 768.5 | 689.5 |
+| 10% 丢包 | 298.7 | 3.2 |
+| 10% 丢包 + 5 ms 抖动 + 1% 乱序 | 234.1 | 1.2 |
 
-[测试配置与逐轮数据](docs/benchmarks/easytier-patch-long/README.md)。
+[测试配置与逐轮数据](docs/benchmarks/easytier-inner-bbr/README.md)。
 
 ## 使用
 

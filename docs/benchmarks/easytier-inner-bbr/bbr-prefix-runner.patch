@@ -1,0 +1,57 @@
+--- bbr-full.py
++++ bbr-prefix.py
+@@ -267,0 +268 @@
++    prefix_only = os.environ.get("ET_VERIFY_MEASURED_PREFIX") == "1"
+@@ -286,0 +288,2 @@
++        if prefix_only and end is not None:
++            break
+@@ -307,0 +311,2 @@
++        if prefix_only and end is not None:
++            break
+@@ -327 +332,4 @@
+-    if total != index*CHUNK or start is None or end is None or total < end[1]:
++    if prefix_only:
++        if start is None or end is None or total != end[1] or total != index*CHUNK+pos or buf[:pos]!=duration_block(blob,index)[:pos]:
++            raise RuntimeError("measured prefix verification failed")
++    elif total != index*CHUNK or start is None or end is None or total < end[1]:
+@@ -329 +337 @@
+-    finish = snap(total,tx,rx)
++    finish = end if prefix_only else snap(total,tx,rx)
+@@ -331,6 +339,7 @@
+-    confirmation = DURATION_ACK+total.to_bytes(8,"big")
+-    connection.sendall(confirmation)
+-    echoed = bytearray(len(confirmation))
+-    recv_exact(connection, memoryview(echoed))
+-    if echoed != confirmation:
+-        raise RuntimeError("duration sender confirmation mismatch")
++    if not prefix_only:
++        confirmation = DURATION_ACK+total.to_bytes(8,"big")
++        connection.sendall(confirmation)
++        echoed = bytearray(len(confirmation))
++        recv_exact(connection, memoryview(echoed))
++        if echoed != confirmation:
++            raise RuntimeError("duration sender confirmation mismatch")
+@@ -346,0 +356,2 @@
++    if prefix_only:
++        result.update(verification_scope="measurement_prefix",drain_completed=False)
+@@ -533 +544,3 @@
+-        or not result["verified_bytes"]>0 or result["verified_bytes"]%CHUNK!=0
++        or not result["verified_bytes"]>0
++        or (result.get("verification_scope")=="measurement_prefix" and (result.get("drain_completed") is not False or d.get("drain_bytes")!=0))
++        or (result.get("verification_scope")!="measurement_prefix" and result["verified_bytes"]%CHUNK!=0)
+@@ -782 +795 @@
+-            base_env.update(XDG_STATE_HOME=str(work/"state"), QTCP_TX_STATS="1")
++            base_env.update(XDG_STATE_HOME=str(work/"state"), QTCP_TX_STATS="1", ET_VERIFY_MEASURED_PREFIX="1")
+@@ -871 +884 @@
+-            if args.backend!="direct-qtcp":
++            if args.backend!="direct-qtcp" and args.backend!="et-bbr":
+@@ -882 +895 @@
+-            if timed:
++            if timed and args.backend!="et-bbr":
+@@ -890,0 +904,3 @@
++            elif timed:
++                if result.get("verification_scope")!="measurement_prefix":raise RuntimeError("missing exact prefix verification")
++                verify_duration_result(result,args.warmup_seconds,args.measure_seconds)
+@@ -1104 +1120 @@
+-    if args.backend not in ("et-qtcp","et-bbr"):raise ValueError("ET qtcp/BBR diagnostic only")
++    if args.backend!="et-bbr":raise ValueError("ET BBR prefix diagnostic only")

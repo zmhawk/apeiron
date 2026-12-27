@@ -205,6 +205,51 @@ class PairTests(unittest.TestCase):
         k["settings"]["backend"]="et-cubic-smoke"
         with self.assertRaises(ValueError):paired(q,k)
 
+    def test_bbr_inner_profile_requires_observed_cc_and_audited_runner(self):
+        import json
+        from compare import paired, compatible_reference_provenance
+        base=Path(__file__).resolve().parents[2]/"docs"/"benchmarks"/"easytier-patch-long"
+        q=json.loads((base/"qtcp.json").read_text())
+        k=json.loads((base/"bbr.json").read_text())
+        for d in (q,k):
+            d["settings"].update(inner_tcp_cc="bbr",diagnostic_inner_flows=1,diagnostic_outer_mode="auto")
+            for r in d["runs"]:
+                wire=r["forward_impairment"]
+                # Exercise the validator with synthetic valid wire and CC
+                # evidence without altering any historical fixture file.
+                wire.update(bytes=1400*wire["packets"])
+                r["netdev_stats"]["router2_ingress"]["rx"]["packets"]=wire["packets"]+wire["drops"]
+                r["et_inner_tcp_cc"]={"tx":"bbr","rx":"bbr"}
+        q["benchmark_harness_sha256"]="42aa3ea9b28ef30b442f27e17ab8bbe11d9e28eb90a938415c8aca80be39a91b"
+        k["benchmark_harness_sha256"]="0826ddb2907563fee775a273443d68f8365d087cc7b9007a47eb9dbf3a8416fb"
+        self.assertTrue(compatible_reference_provenance(q,k))
+        self.assertEqual(len(paired(q,k)),3)
+        wrong=copy.deepcopy(k);wrong["runs"][0]["et_inner_tcp_cc"]["tx"]="cubic"
+        with self.assertRaises(ValueError):paired(q,wrong)
+        wrong=copy.deepcopy(k);wrong["settings"]["diagnostic_inner_flows"]=2
+        with self.assertRaises(ValueError):paired(q,wrong)
+        wrong=copy.deepcopy(k);wrong["benchmark_harness_sha256"]="different"
+        self.assertFalse(compatible_reference_provenance(q,wrong))
+        wrong=copy.deepcopy(k);wrong["binary_sha256"]="different"
+        self.assertFalse(compatible_reference_provenance(q,wrong))
+        full=k.pop("benchmark_harness_sha256")
+        prefix="ce3542e22712c662ba696d9cac9ac57ea783d806e736167a3ad8e807dacdc1ed"
+        k["benchmark_harnesses"]=[full,prefix]
+        for r in k["runs"]:
+            r["benchmark_harness_sha256"]=full if r["case"]=="clean" else prefix
+            if r["case"]!="clean":
+                r.update(verification_scope="measurement_prefix",drain_completed=False)
+                r["verified_bytes"]-=r["duration"]["drain_bytes"]
+                r["duration"]["drain_bytes"]=0
+        self.assertEqual(len(paired(q,k)),3)
+        invalid=copy.deepcopy(k)
+        run=next(r for r in invalid["runs"] if r["case"]!="clean")
+        run["drain_completed"]=True
+        with self.assertRaises(RuntimeError):paired(q,invalid)
+        invalid=copy.deepcopy(k)
+        next(r for r in invalid["runs"] if r["case"]!="clean")["benchmark_harness_sha256"]="unapproved"
+        self.assertFalse(compatible_reference_provenance(q,invalid))
+
     def test_pair_only_identical_raw_profiles(self):
         from compare import paired, chart
         import xml.etree.ElementTree as ET
@@ -269,6 +314,33 @@ class DurationTests(unittest.TestCase):
         invalid=copy.deepcopy(result)
         invalid["measurement_window_complete"]=False
         with self.assertRaises(RuntimeError):verify_duration_result(invalid,.02,.05)
+
+    def test_measurement_prefix_checks_partial_block_without_drain(self):
+        blob=b"".join(i.to_bytes(8,"big")+b for i,b in enumerate(fixture()[:2]))
+        for corrupt in (False,True):
+            with self.subTest(corrupt=corrupt):
+                a,b=socket.socketpair()
+                def server():
+                    with a:
+                        a.recv(1)
+                        block=duration_block(blob,0)[:1234]
+                        if corrupt:block=bytes([block[0]^1])+block[1:]
+                        a.sendall(block)
+                        time.sleep(.15)
+                thread=threading.Thread(target=server);thread.start()
+                with b,patch("tunnel.snap",self.snapshot),patch("tunnel.rss",lambda _:0),patch("tunnel.os.sysconf",lambda _:100),contextlib.redirect_stdout(io.StringIO()):
+                    if corrupt:
+                        with self.assertRaisesRegex(RuntimeError,"prefix verification failed"):
+                            duration_receive(b,blob,.02,.04,1,2,self.snapshot(0),prefix_only=True)
+                    else:
+                        result=duration_receive(b,blob,.02,.04,1,2,self.snapshot(0),prefix_only=True)
+                        self.assertEqual(result["verified_bytes"],1234)
+                        self.assertEqual(result["verification_scope"],"measurement_prefix")
+                        self.assertFalse(result["drain_completed"])
+                        verify_duration_result(result,.02,.04,allow_prefix=True)
+                        with self.assertRaises(RuntimeError):verify_duration_result(result,.02,.04)
+                thread.join(3)
+                self.assertFalse(thread.is_alive())
 
     def test_duration_rejects_premature_eof(self):
         blob=b"".join(i.to_bytes(8,"big")+b for i,b in enumerate(fixture()[:2]))

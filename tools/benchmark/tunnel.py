@@ -195,6 +195,13 @@ def duration_serve(connection, blob):
     print(f"DURATION_VERIFIED {total}", flush=True)
 
 
+def verify_connected_cc(connection, expected):
+    actual=connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_CONGESTION,16).rstrip(b"\0").decode()
+    if actual!=expected:
+        raise RuntimeError(f"expected {expected} on connected socket, got {actual}")
+    print("INNER_TCP_CC "+actual,flush=True)
+
+
 def duration_listener(blob_path, address="127.0.0.1", cc=None):
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -205,6 +212,7 @@ def duration_listener(blob_path, address="127.0.0.1", cc=None):
         connection, _ = listener.accept()
         with connection:
             connection.settimeout(600)
+            if cc:verify_connected_cc(connection,cc)
             duration_serve(connection, Path(blob_path).read_bytes())
 
 
@@ -217,7 +225,7 @@ def duration_metric(a, b):
             **{f"{name}_cpu_seconds_per_gib": None for name in ("tx","rx","whole_vm")}}
 
 
-def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=False,kernel_initial=None):
+def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=False,kernel_initial=None, *, prefix_only=False):
     """Verify all delivered data, including partial boundary blocks and drain.
 
     Actual user-space read completion timestamps define delivery, not packet
@@ -251,6 +259,8 @@ def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=Fa
     while not ended:
         now = time.monotonic()
         advance(now)
+        if prefix_only and end is not None:
+            break
         if end is None:
             if first is None:
                 connection.settimeout(120)
@@ -272,6 +282,8 @@ def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=Fa
         if first is None:
             first = now
         advance(now)
+        if prefix_only and end is not None:
+            break
         total += count
         pos += count
         if pos != CHUNK:
@@ -291,16 +303,20 @@ def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=Fa
             last_delivery = now
         index += 1
         pos = 0
-    if total != index*CHUNK or start is None or end is None or total < end[1]:
+    if prefix_only:
+        if start is None or end is None or total != end[1] or total != index*CHUNK+pos or buf[:pos]!=duration_block(blob,index)[:pos]:
+            raise RuntimeError("measured prefix verification failed")
+    elif total != index*CHUNK or start is None or end is None or total < end[1]:
         raise RuntimeError("duration delivery accounting mismatch")
-    finish = snap(total,tx,rx)
+    finish = end if prefix_only else snap(total,tx,rx)
     peak=[rss(tx),rss(rx)]
-    confirmation = DURATION_ACK+total.to_bytes(8,"big")
-    connection.sendall(confirmation)
-    echoed = bytearray(len(confirmation))
-    recv_exact(connection, memoryview(echoed))
-    if echoed != confirmation:
-        raise RuntimeError("duration sender confirmation mismatch")
+    if not prefix_only:
+        confirmation = DURATION_ACK+total.to_bytes(8,"big")
+        connection.sendall(confirmation)
+        echoed = bytearray(len(confirmation))
+        recv_exact(connection, memoryview(echoed))
+        if echoed != confirmation:
+            raise RuntimeError("duration sender confirmation mismatch")
     gaps.sort()
     result={"verified_bytes":total,"verification":"exact","full":duration_metric(begin,finish),
             "body":duration_metric(start,end),"measurement_window_complete":True,
@@ -311,6 +327,8 @@ def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=Fa
             "p999_delivery_gap_ms":quantile(gaps,.999),"max_delivery_gap_ms":gaps[-1],
             "delivery_gaps_ge_300ms":sum(x>=300 for x in gaps),
             "tx_peak_rss_kib":peak[0],"rx_peak_rss_kib":peak[1]}
+    if prefix_only:
+        result.update(verification_scope="measurement_prefix",drain_completed=False)
     if kernel:
         result.update(rx_socket_buffer_bytes=connection.getsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF),
                       rx_window_clamp_bytes=connection.getsockopt(socket.IPPROTO_TCP,socket.TCP_WINDOW_CLAMP),
@@ -319,7 +337,7 @@ def duration_receive(connection, blob, warmup, measure, tx, rx, begin, kernel=Fa
     return result
 
 
-def duration_client(blob_path,warmup,measure,tx,rx,kernel=False,send_bytes=0,receive_bytes=0,address_override=None,cc=None):
+def duration_client(blob_path,warmup,measure,tx,rx,kernel=False,send_bytes=0,receive_bytes=0,address_override=None,cc=None, *, prefix_only=False):
     blob=Path(blob_path).read_bytes()
     begin=snap(0,tx,rx)
     address=address_override or (("192.0.2.2",41000) if kernel else ("127.0.0.1",10821))
@@ -331,9 +349,10 @@ def duration_client(blob_path,warmup,measure,tx,rx,kernel=False,send_bytes=0,rec
             connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
             kernel_buffers(connection,send_bytes,receive_bytes)
         connection.connect(address)
+        if cc:verify_connected_cc(connection,cc)
         if kernel:kernel_buffers(connection,send_bytes,receive_bytes)
         initial=kernel_buffer_state(connection) if kernel else None
-        duration_receive(connection,blob,warmup,measure,tx,rx,begin,kernel,initial)
+        duration_receive(connection,blob,warmup,measure,tx,rx,begin,kernel,initial,prefix_only=prefix_only)
 
 
 def kernel_buffers(connection, send_bytes, receive_bytes):
@@ -430,15 +449,17 @@ def kernel_receive(blob_path,size,tx,send_bytes=0,receive_bytes=0):
                           "kernel_rx_buffers":kernel_buffer_state(connection),"kernel_rx_buffers_initial":initial}),flush=True)
 
 
-def verify_duration_result(result,warmup,measure):
+def verify_duration_result(result,warmup,measure,*,allow_prefix=False):
     d=result.get("duration",{})
+    prefix=result.get("verification_scope")=="measurement_prefix"
     if (not result.get("measurement_window_complete") or result["verification"]!="exact"
+        or (prefix and (not allow_prefix or result.get("drain_completed") is not False or d.get("drain_bytes")!=0))
         or d.get("warmup_seconds")!=warmup or d.get("measure_seconds")!=measure
         or not measure-0.05<=d.get("actual_measure_seconds",-1)<=measure+0.5
         or result["body"]["bytes"]!=d.get("measured_bytes")
         or not math.isclose(result["body"]["seconds"],d.get("actual_measure_seconds",-1),abs_tol=1e-6)
         or not math.isclose(result["body"]["mbps"],result["body"]["bytes"]*8/result["body"]["seconds"]/1e6,rel_tol=1e-6,abs_tol=1e-6)
-        or not result["verified_bytes"]>0 or result["verified_bytes"]%CHUNK!=0
+        or not result["verified_bytes"]>0 or (not prefix and result["verified_bytes"]%CHUNK!=0)
         or result["verified_bytes"]!=sum(d.get(k,-1) for k in ("warmup_bytes","measured_bytes","drain_bytes"))
         or any(d.get(k,-1)<0 for k in ("warmup_bytes","measured_bytes","drain_bytes"))):
         raise RuntimeError("incomplete or inconsistent duration measurement")
@@ -746,10 +767,10 @@ def run_case(args, case, seed):
             elif args.backend in ET_BACKENDS:
                 easytier_configs(work,args)
                 # Limit changes to the two isolated endpoint namespaces. The
-                # inner application uses cubic explicitly in both modes; outer
+                # inner application uses BBR explicitly in both modes; outer
                 # TCP inherits the selected controller and equal nominal limits.
                 txb,rxb=(args.matched_buffers[k] for k in ("tx_bytes","rx_bytes"))
-                et_cc="bbr" if args.backend=="et-bbr" else "cubic"
+                et_cc="cubic" if args.backend=="et-cubic-smoke" else "bbr"
                 for ns in (R,L):
                     for key,value in (("tcp_wmem",f"4096 {2*txb} {2*txb}"),
                                       ("tcp_rmem",f"4096 {2*rxb} {2*rxb}"),
@@ -795,7 +816,7 @@ def run_case(args, case, seed):
                 receiver=spawn(L,[sys.executable,HERE,"_kernel_duration_receive",blob,*timing,sender.pid,args.matched_buffers["tx_bytes"],args.matched_buffers["rx_bytes"]] if timed else [sys.executable,HERE,"_kernel_receive",blob,size,sender.pid,args.matched_buffers["tx_bytes"],args.matched_buffers["rx_bytes"]],"result.log",base_env)
             receiver.wait(timeout=args.timeout)
             if receiver.returncode:raise RuntimeError("payload transfer verification failed")
-            if args.backend!="direct-qtcp":
+            if args.backend!="direct-qtcp" and args.backend not in ET_BACKENDS:
                 sender.wait(timeout=10)
                 if sender.returncode:raise RuntimeError("backend did not receive confirmation")
             text=(work/"result.log").read_text()
@@ -806,7 +827,7 @@ def run_case(args, case, seed):
                               delivery_gaps_ge_300ms=tail["counts_ge_ms"]["300"])
                 result["whole_vm_cpu_seconds_per_gib_full"]=(host_ticks()-host_start)/os.sysconf("SC_CLK_TCK")/(size/2**30)
             if result["verification"]!="exact":raise RuntimeError("wrong verification mode")
-            if timed:
+            if timed and args.backend not in ET_BACKENDS:
                 marker=f"DURATION_VERIFIED {result['verified_bytes']}"
                 source_log=work/("backend.log" if args.backend=="tunnel" or args.backend in ET_BACKENDS else "server.log")
                 for _ in range(300):
@@ -815,6 +836,9 @@ def run_case(args, case, seed):
                     time.sleep(.1)
                 else:raise RuntimeError("sender duration ACK not observed")
                 verify_duration_result(result,args.warmup_seconds,args.measure_seconds)
+            elif timed:
+                if result.get("verification_scope")!="measurement_prefix":raise RuntimeError("missing exact measurement prefix verification")
+                verify_duration_result(result,args.warmup_seconds,args.measure_seconds,allow_prefix=True)
             elif result["verified_bytes"]!=size:raise RuntimeError("wrong verified byte count")
             # Make sure the optional device diagnostic sample has been emitted.
             # This sleep is outside the measured application transfer.
@@ -828,6 +852,12 @@ def run_case(args, case, seed):
             if args.backend in ("direct-qtcp","tunnel"):
                 result["qtcp_buffers"]={role:qtcp_buffer_log(log) for role,log in zip(("tx","rx"),logs)}
             if args.backend in ET_BACKENDS:
+                inner_logs=[(work/"backend.log").read_text(),text]
+                inner_cc={role:re.findall(r"^INNER_TCP_CC (\w+)$",log,re.M)
+                          for role,log in zip(("tx","rx"),inner_logs)}
+                if inner_cc!={"tx":["bbr"],"rx":["bbr"]}:
+                    raise RuntimeError("inner EasyTier TCP did not use BBR at both endpoints")
+                result["et_inner_tcp_cc"]={role:values[0] for role,values in inner_cc.items()}
                 result["et_virtual_mtu"]=et_mtu
                 result["et_virtual_links"]=et_links
                 if et_links!=[et_virtual_link(ns,f"10.77.0.{i}",args.ethtool) for i,ns in enumerate((R,L),1)]:
@@ -1018,7 +1048,7 @@ def main():
         raise ValueError("Linux BBR requires --rate auto")
     if args.backend=="tcp-brutal" and args.rate=="auto":
         raise ValueError("TCP Brutal requires a fixed effective receive rate")
-    if args.backend in ("linux-bbr","tcp-brutal","et-bbr") and sys.platform=="linux":
+    if args.backend in ("linux-bbr","tcp-brutal",*ET_BACKENDS) and sys.platform=="linux":
         cc = "brutal" if args.backend=="tcp-brutal" else "bbr"
         available = Path("/proc/sys/net/ipv4/tcp_available_congestion_control").read_text().split()
         if cc not in available:
@@ -1073,7 +1103,7 @@ def main():
         settings["tuning"]="production defaults" if args.backend=="direct-qtcp" else "matched qtcp default nominal buffers; Linux double accounting; TCP_NODELAY; requested CC"
     if args.backend in ET_BACKENDS:
         settings.update(protocol="EasyTier virtual IPv4 TCP",tls="EasyTier secure mode and encryption",
-                        easytier_upstream=ET_UPSTREAM,easytier_patch_sha256=args.easytier_patch_sha256,inner_tcp_cc="cubic",
+                        easytier_upstream=ET_UPSTREAM,easytier_patch_sha256=args.easytier_patch_sha256,inner_tcp_cc="bbr",verification_scope="measurement_prefix",
                         storage="production defaults" if args.backend=="et-qtcp" else "kernel socket",
                         tuning="production defaults" if args.backend=="et-qtcp" else "matched qtcp nominal buffers; Linux double accounting; selected outer CC",
                         native_gso_policy="auto" if args.backend=="et-qtcp" else "kernel",
@@ -1123,9 +1153,9 @@ if __name__ == "__main__":
     elif len(sys.argv)>1 and sys.argv[1]=="_duration_receive":
         duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]))
     elif len(sys.argv)>1 and sys.argv[1]=="_et_duration_serve":
-        duration_listener(sys.argv[2],"10.77.0.1","cubic")
+        duration_listener(sys.argv[2],"10.77.0.1","bbr")
     elif len(sys.argv)>1 and sys.argv[1]=="_et_duration_receive":
-        duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]),address_override=("10.77.0.1",18080),cc="cubic")
+        duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]),address_override=("10.77.0.1",18080),cc="bbr",prefix_only=True)
     elif len(sys.argv)>1 and sys.argv[1]=="_kernel_duration_receive":
         duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),os.getpid(),True,int(sys.argv[6]),int(sys.argv[7]))
     elif len(sys.argv)>1 and sys.argv[1]=="_kernel_serve":
