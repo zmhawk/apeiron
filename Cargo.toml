@@ -57,7 +57,7 @@ toml = "0.8"
 tikv-jemallocator = { version = "0.8", default-features = false }
 
 [features]
-std = ["managed/std", "alloc"]
+std = ["managed/std", "alloc", "dep:ring"]
 alloc = ["managed/alloc", "defmt?/alloc"]
 verbose = []
 defmt = ["dep:defmt", "heapless/defmt"]

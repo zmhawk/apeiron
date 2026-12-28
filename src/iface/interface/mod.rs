@@ -21,6 +21,8 @@ mod sixlowpan;
 pub(crate) mod multicast;
 #[cfg(feature = "socket-tcp")]
 mod tcp;
+#[cfg(all(feature = "std", feature = "socket-tcp"))]
+mod tcp_isn;
 #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
 mod udp;
 
@@ -150,6 +152,8 @@ pub struct InterfaceInner {
     caps: DeviceCapabilities,
     now: Instant,
     rand: Rand,
+    #[cfg(all(feature = "std", feature = "socket-tcp", not(test)))]
+    tcp_isn: tcp_isn::TcpIsn,
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     neighbor_cache: NeighborCache,
@@ -192,7 +196,9 @@ pub struct Config {
     /// It is strongly recommended that the random seed is different on each boot,
     /// to avoid problems with TCP port/sequence collisions.
     ///
-    /// The seed doesn't have to be cryptographically secure.
+    /// Hosted TCP initial sequence numbers use an independent OS-generated
+    /// secret. For builds without `std`, this seed is also used for TCP
+    /// initial sequence numbers; supply unpredictable entropy if available.
     pub random_seed: u64,
 
     /// Set the Hardware address the interface will use.
@@ -370,6 +376,8 @@ impl Interface {
                 #[cfg(feature = "proto-ipv6-slaac")]
                 slaac_updated: Instant::from_millis(0),
                 rand,
+                #[cfg(all(feature = "std", feature = "socket-tcp", not(test)))]
+                tcp_isn: tcp_isn::TcpIsn::new(),
             },
         }
     }
@@ -1131,6 +1139,12 @@ impl InterfaceInner {
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn ip_mtu(&self) -> usize {
         self.caps.ip_mtu()
+    }
+
+    #[cfg(all(feature = "std", feature = "socket-tcp", not(test)))]
+    pub(crate) fn tcp_isn(&mut self, local: IpEndpoint, remote: IpEndpoint) -> TcpSeqNumber {
+        let now = self.now();
+        self.tcp_isn.generate(now, local, remote)
     }
 
     #[allow(unused)] // unused depending on which sockets are enabled, and in tests

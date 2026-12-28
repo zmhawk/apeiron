@@ -2214,19 +2214,25 @@ impl<'a> Socket<'a> {
         self.seed_brutal_from_interface(cx);
         self.set_state(State::SynSent);
 
-        let seq = Self::random_seq_no(cx);
+        let seq = self.random_seq_no(cx);
         self.local_seq_no = seq;
         self.remote_last_seq = seq;
         Ok(())
     }
 
     #[cfg(test)]
-    fn random_seq_no(_cx: &mut Context) -> TcpSeqNumber {
+    fn random_seq_no(&self, _cx: &mut Context) -> TcpSeqNumber {
         TcpSeqNumber(10000)
     }
 
-    #[cfg(not(test))]
-    fn random_seq_no(cx: &mut Context) -> TcpSeqNumber {
+    #[cfg(all(feature = "std", not(test)))]
+    fn random_seq_no(&self, cx: &mut Context) -> TcpSeqNumber {
+        let tuple = self.tuple.expect("TCP sequence number requires a connection tuple");
+        cx.tcp_isn(tuple.local, tuple.remote)
+    }
+
+    #[cfg(all(not(feature = "std"), not(test)))]
+    fn random_seq_no(&self, cx: &mut Context) -> TcpSeqNumber {
         TcpSeqNumber(cx.rand().rand_u32() as i32)
     }
 
@@ -5335,7 +5341,7 @@ impl<'a> Socket<'a> {
                 });
                 #[cfg(feature = "alloc")]
                 self.seed_brutal_from_interface(cx);
-                self.local_seq_no = Self::random_seq_no(cx);
+                self.local_seq_no = self.random_seq_no(cx);
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
                 self.tx_saved_high = None;
