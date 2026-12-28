@@ -53,11 +53,35 @@ const MTU: usize = 1400;
 pub const FIRST: u16 = 24000;
 pub const LAST: u16 = 24999;
 
+/// One admission budget shared by both address families. Half-open TCP
+/// and TLS setup consume only pending permits; authenticated connections
+/// consume the separately configured production capacity.
+pub(super) struct AdmissionBudget {
+    pending: Arc<Semaphore>,
+    authorized: Arc<Semaphore>,
+    pending_limit: usize,
+    limit: usize,
+}
+impl AdmissionBudget {
+    pub(super) fn new(limit: usize) -> io::Result<Arc<Self>> {
+        if limit == 0 || limit > Semaphore::MAX_PERMITS {
+            return Err(io::Error::other("invalid authenticated connection capacity"));
+        }
+        let pending_limit = limit.saturating_mul(2).clamp(8, 64);
+        Ok(Arc::new(Self {pending:Arc::new(Semaphore::new(pending_limit)),
+            authorized:Arc::new(Semaphore::new(limit)),pending_limit,limit}))
+    }
+}
+
 #[derive(Default)]
 struct Record {
     // Record lifetime identity, independent of the recyclable SocketHandle.
     owner: Arc<()>,
     accept_slot: Option<OwnedSemaphorePermit>,
+    pending_slot: Option<OwnedSemaphorePermit>,
+    pending: bool,
+    admission_budget: Option<Arc<AdmissionBudget>>,
+    authenticated_timeout_secs: u64,
     h2_delivery: Option<(Arc<super::http2::PeerActivity>, u64)>,
     dial_reply: Option<Reply>,
     read: Option<Waker>,
@@ -429,8 +453,38 @@ impl QStream {
     }
 
     /// Called by the tunnel only after TLS setup and its authorization check.
-    pub(super) fn authorize_peer(&mut self) {
+    pub(super) fn authorize_peer(&mut self) -> io::Result<()> {
+        {
+            let mut shared = self.lock_shared()?;
+            let Shared {sockets,active,failed}=&mut *shared;
+            if *failed { return Err(dead()); }
+            let record=active.get(&self.handle).ok_or_else(reset)?;
+            if record.pending {
+                let budget=record.admission_budget.as_ref().ok_or_else(reset)?;
+                // Retired full buffers retain their own existing lifecycle
+                // bound; pending connections can never consume this budget.
+                let full=active.values().filter(|r| !r.pending).count();
+                if full as u128 >= 4 * budget.limit as u128 {
+                    return Err(io::Error::other("authenticated transport retirement capacity exhausted"));
+                }
+                let permit=budget.authorized.clone().try_acquire_owned()
+                    .map_err(|_|io::Error::other("authenticated transport capacity exhausted"))?;
+                let socket=sockets.get_mut::<Socket>(self.handle);
+                if !socket.promote_hosted() { return Err(io::Error::other("cannot promote authenticated buffers")); }
+                if std::env::var("QTCP_TX_STATS").as_deref() == Ok("1") {
+                    eprintln!("QTCP_BUFFERS {{\"tx_bytes\":{},\"rx_bytes\":{}}}", socket.send_capacity(), socket.recv_capacity());
+                }
+                let record=active.get_mut(&self.handle).ok_or_else(reset)?;
+                socket.set_timeout((record.authenticated_timeout_secs!=0).then(||
+                    smoltcp::time::Duration::from_secs(record.authenticated_timeout_secs)));
+                record.pending=false;
+                record.pending_slot.take();
+                record.accept_slot=Some(permit);
+            }
+        }
         self.admission=connection_admission::finish_peer_admission(self.admission,true);
+        self.notify.wake();
+        Ok(())
     }
 
     fn require_peer_admission(mut self)->Self {
@@ -487,6 +541,7 @@ impl QStream {
             && let Some(rec)=shared.active.get_mut(&self.handle) {
             rec.dropped=true;
             rec.accept_slot.take();
+            rec.pending_slot.take();
             rec.cancel_waiters();
             shared.sockets.get_mut::<Socket>(self.handle).abort();
         }
@@ -815,6 +870,7 @@ impl Drop for QStream {
                 && !rec.dropped {
                 rec.dropped = true;
                 rec.accept_slot.take();
+                rec.pending_slot.take();
                 rec.cancel_waiters();
                 let socket=shared.sockets.get_mut::<Socket>(self.handle);
                 if connection_admission::publication_drop_aborts(self.claimed,self.admission) {
@@ -872,7 +928,7 @@ pub(super) fn start_with_shared_listener_limit(
     accept_slots: Option<Arc<Semaphore>>,
 ) -> Result<(Dialer, async_mpsc::UnboundedReceiver<QStream>), Error> {
     let (guard,dialer,rx)=start_inner(dial,interface,local,peer,port,limit,tuning,require_peer_admission,
-        send_cache,accept_slots,None,None)?;
+        send_cache,accept_slots,None,None,None)?;
     guard.detach();
     Ok((dialer,rx))
 }
@@ -883,29 +939,36 @@ pub(super) fn start_punch(
         return Err("invalid simultaneous-open local endpoint".into());
     }
     let (guard,dialer,accepted)=start_inner(true,interface,local.ip(),Some(remote.ip()),remote.port(),
-        1,tuning,false,None,None,None,Some(local.port()))?;
+        1,tuning,false,None,None,None,Some(local.port()),None)?;
     guard.detach();
     drop(accepted);
     Ok(dialer)
 }
 
-pub(super) fn start_config(config: &Settings, local: IpAddr, accept_slots: Option<Arc<Semaphore>>)
+pub(super) fn start_config(config: &Settings, local: IpAddr, accept_slots: Option<Arc<Semaphore>>,
+    admission_budget: Option<Arc<AdmissionBudget>>)
     -> Result<Transport, Error>
 {
     let mut config = config.clone();
     config.local_ip = local;
     config.dual_stack = false; // each worker owns and cleans up only its family's firewall rule
     let require_peer_admission = matches!(&config.tls, super::tls_config::TlsConfig::Accept(_));
+    if admission_budget.is_some() && (config.send_cache.is_some()
+        || std::env::var_os("QTCP_LAB_TIERED_RX_DIR").is_some()
+        || std::env::var_os("QTCP_LAB_TIERED_TX_DIR").is_some()) {
+        return Err("experimental tiered storage is not supported on authenticated listeners".into());
+    }
     let interface = config.interface.clone();
     start_inner(config.mode == Mode::Dial,&interface,local,config.peer_ip,
         config.wire_port,config.max_connections,config.tuning,require_peer_admission,
-        config.send_cache.clone(),accept_slots,Some(config),None)
+        config.send_cache.clone(),accept_slots,Some(config),None,admission_budget)
 }
 
 fn start_inner(
     dial: bool, interface: &str, local: IpAddr, peer: Option<IpAddr>, port: u16, limit: usize,
     tuning: Tuning, require_peer_admission: bool, send_cache: Option<SendCache>,
     accept_slots: Option<Arc<Semaphore>>, config: Option<Settings>, fixed_source: Option<u16>,
+    admission_budget: Option<Arc<AdmissionBudget>>,
 ) -> Result<Transport, Error> {
     let shared = Arc::new(Mutex::new(Shared {
         sockets: SocketSet::new(vec![]), active: BTreeMap::new(), failed: false,
@@ -930,7 +993,7 @@ fn start_inner(
                 let routed_transport = config.as_ref().is_some_and(|config| config.transport_namespace.is_some());
                 let reactor = build_reactor(dial,&interface,local,peer,port,limit,tuning,
                     require_peer_admission,send_cache,accept_slots,shared.clone(),
-                    worker_notify,worker_stop,rx,accepted,routed_transport,fixed_source)?;
+                    worker_notify,worker_stop,rx,accepted,routed_transport,fixed_source,admission_budget)?;
                 Ok((reactor, firewall))
             };
             match initialize() {
@@ -961,7 +1024,7 @@ fn build_reactor(
     tuning: Tuning, require_peer_admission: bool, send_cache: Option<SendCache>,
     accept_slots: Option<Arc<Semaphore>>, shared: Arc<Mutex<Shared>>, notify: Arc<Notify>,
     stop: Arc<AtomicBool>, rx: mpsc::Receiver<(Tuning,Reply)>,
-    accepted: async_mpsc::UnboundedSender<QStream>, routed_transport: bool, fixed_source: Option<u16>,
+    accepted: async_mpsc::UnboundedSender<QStream>, routed_transport: bool, fixed_source: Option<u16>, admission_budget: Option<Arc<AdmissionBudget>>,
 ) -> Result<Reactor, Error> {
     if Some(local) == peer || (dial && peer.is_none()) || port == 0 || (fixed_source.is_none() && (FIRST..=LAST).contains(&port)) {
         return Err("use distinct peer IP addresses and valid qtcp ports".into());
@@ -1093,7 +1156,7 @@ fn build_reactor(
         eprintln!("qtcp bandwidth history storage unavailable; keeping in-memory history");
     }
     Ok(Reactor {
-        dial, peer, port, tuning, limit, require_peer_admission, accept_slots, send_cache,
+        dial, peer, port, tuning, limit, require_peer_admission, accept_slots, send_cache, admission_budget,
         shared, notify, stop, iface, dev, rx, accepted, routed_transport,
         next_port: local_first + u16::from_ne_bytes([seed[0], seed[1]]) % (local_last - local_first + 1),
         local_first,local_last,
@@ -1109,6 +1172,7 @@ struct Reactor {
     limit: usize,
     require_peer_admission: bool,
     accept_slots: Option<Arc<Semaphore>>,
+    admission_budget: Option<Arc<AdmissionBudget>>,
     send_cache: Option<SendCache>,
     shared: Arc<Mutex<Shared>>,
     notify: Arc<Notify>,
@@ -1154,6 +1218,7 @@ impl Reactor {
     fn run(mut self) -> io::Result<()> {
         let mut awaiting = Vec::new();
         let mut awaiting_slots:BTreeMap<SocketHandle,OwnedSemaphorePermit>=BTreeMap::new();
+        let mut awaiting_deadlines:BTreeMap<SocketHandle,std::time::Instant>=BTreeMap::new();
         let mut requests_closed=false;
         let mut stat_at = std::time::Instant::now();
         let queue_trace = std::env::var("QTCP_LAB_RX_QUEUE_TRACE").as_deref()==Ok("1");
@@ -1217,13 +1282,21 @@ impl Reactor {
                 }
                 // Example-level connection bound, not a congestion-control limit.
                 while !self.dial && owner_open
-                    && connection_admission::has_room(active.len(),live,awaiting.len(),self.limit)
-                    // A dual-stack group keeps one idle socket per family
-                    // rather than allocating two full idle pools.
-                    && self.accept_slots.as_ref().is_none_or(|slots|
-                        slots.available_permits()>0 && !awaiting.iter().any(|&h|sockets.get::<Socket>(h).state()==State::Listen))
+                    && if let Some(budget)=&self.admission_budget {
+                        let pending=active.values().filter(|r|r.pending).count();
+                        budget.pending.available_permits()>0
+                            && pending.saturating_add(awaiting.len()) < 4*budget.pending_limit
+                            && !awaiting.iter().any(|&h|sockets.get::<Socket>(h).state()==State::Listen)
+                    }else{
+                        connection_admission::has_room(active.len(),live,awaiting.len(),self.limit)
+                            && self.accept_slots.as_ref().is_none_or(|slots|
+                                slots.available_permits()>0 && !awaiting.iter().any(|&h|sockets.get::<Socket>(h).state()==State::Listen))
+                    }
                 {
-                    let mut s = self.tuning.socket();
+                    let mut s = self.tuning.socket_with_admission(self.admission_budget.is_some());
+                    if self.admission_budget.is_some() {
+                        s.set_timeout(Some(smoltcp::time::Duration::from_secs(10)));
+                    }
                     s.listen(self.port).map_err(io::Error::other)?;
                     install_tiered_rx(&mut s,&self.notify)?;
                     awaiting.push(sockets.add(s));
@@ -1314,8 +1387,21 @@ impl Reactor {
                     let state=sockets.get::<Socket>(h).state();
                     // One shared capacity across IPv4 and IPv6, including
                     // handshakes; idle listening sockets hold no reservation.
+                    if state==State::Listen {
+                        awaiting_slots.remove(&h);
+                        awaiting_deadlines.remove(&h);
+                    }
+                    if self.admission_budget.is_some() && state==State::SynReceived {
+                        let deadline=awaiting_deadlines.entry(h)
+                            .or_insert_with(||std::time::Instant::now()+std::time::Duration::from_secs(10));
+                        if std::time::Instant::now()>=*deadline {
+                            sockets.get_mut::<Socket>(h).abort();
+                            continue;
+                        }
+                    }
+                    let admission_slots=self.admission_budget.as_ref().map(|b|&b.pending).or(self.accept_slots.as_ref());
                     if matches!(state,State::SynReceived|State::Established|State::CloseWait)
-                        && let Some(slots)=&self.accept_slots
+                        && let Some(slots)=admission_slots
                         && !awaiting_slots.contains_key(&h)
                     {
                         match slots.clone().try_acquire_owned() {
@@ -1331,7 +1417,12 @@ impl Reactor {
                                 continue
                             }
                             awaiting.swap_remove(i);
-                            let record=Record{accept_slot:awaiting_slots.remove(&h),..Record::default()};
+                            awaiting_deadlines.remove(&h);
+                            let permit=awaiting_slots.remove(&h);
+                            let record=if let Some(budget)=&self.admission_budget {
+                                Record{pending:true,pending_slot:permit,admission_budget:Some(budget.clone()),
+                                    authenticated_timeout_secs:self.tuning.timeout_secs,..Record::default()}
+                            } else {Record{accept_slot:permit,..Record::default()}};
                             let stream=QStream::new(&self.shared,&self.notify,h,&record.owner);
                             active.insert(h,record);
                             new_inbound.push(if self.require_peer_admission {
@@ -1341,6 +1432,7 @@ impl Reactor {
                         State::Closed if sockets.get::<Socket>(h).transport_reclaimable() => {
                             awaiting.swap_remove(i);
                             awaiting_slots.remove(&h);
+                            awaiting_deadlines.remove(&h);
                             sockets.remove(h);
                         }
                         _ => (),
@@ -1815,10 +1907,38 @@ mod stream_tests {
     }
 
     #[test]
+    fn pending_and_authenticated_capacity_are_independent() {
+        let (f,wire)=Fixture::new();
+        let mut wire=wire.require_peer_admission();
+        let budget=AdmissionBudget::new(1).unwrap();
+        let occupied=budget.authorized.clone().try_acquire_owned().unwrap();
+        let pending=budget.pending.clone().try_acquire_owned().unwrap();
+        {
+            let mut shared=f.shared.lock().unwrap();
+            let record=shared.active.get_mut(&f.client).unwrap();
+            record.pending=true;
+            record.pending_slot=Some(pending);
+            record.admission_budget=Some(budget.clone());
+            record.authenticated_timeout_secs=60;
+        }
+        assert_eq!(budget.pending.available_permits(),budget.pending_limit-1);
+        assert!(wire.authorize_peer().is_err());
+        assert_eq!(budget.pending.available_permits(),budget.pending_limit-1);
+        assert!(wire.admission.required && !wire.admission.authorized);
+        drop(occupied);
+        wire.authorize_peer().unwrap();
+        assert_eq!(budget.pending.available_permits(),budget.pending_limit);
+        assert_eq!(budget.authorized.available_permits(),0);
+        assert!(wire.admission.authorized);
+        drop(wire);
+        assert_eq!(budget.authorized.available_permits(),1);
+    }
+
+    #[test]
     fn authorized_stream_still_uses_graceful_shutdown_and_retains_data() {
         let (mut f,wire)=Fixture::new();
         let mut wire=wire.require_peer_admission();
-        wire.authorize_peer();
+        wire.authorize_peer().unwrap();
         f.with_socket(f.client,|s|assert_eq!(s.send_slice(b"accepted"),Ok(8)));
         drop(wire);
         assert_eq!(f.state(),State::FinWait1);

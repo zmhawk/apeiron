@@ -107,6 +107,25 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     }
 }
 
+#[cfg(feature = "alloc")]
+impl RingBuffer<'_, u8> {
+    /// Expand owned byte storage without changing the logical queue or
+    /// any reassembly offsets in the unallocated portion of the old ring.
+    pub(crate) fn grow_owned(&mut self, capacity: usize) -> bool {
+        let old = self.capacity();
+        if capacity < old { return false; }
+        if capacity == old { return true; }
+        if !matches!(&self.storage, ManagedSlice::Owned(_)) { return false; }
+        let mut storage = alloc::vec![0; capacity];
+        let first = old - self.read_at;
+        storage[..first].copy_from_slice(&self.storage[self.read_at..]);
+        storage[first..old].copy_from_slice(&self.storage[..self.read_at]);
+        self.storage = ManagedSlice::Owned(storage);
+        self.read_at = 0;
+        true
+    }
+}
+
 /// This is the "discrete" ring buffer interface: it operates with single elements,
 /// and boundary conditions (empty/full) are errors.
 impl<'a, T: 'a> RingBuffer<'a, T> {
@@ -394,6 +413,22 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn growth_preserves_wrapped_queue_and_uncommitted_bytes() {
+        let mut ring=RingBuffer::new(vec![0u8;8]);
+        assert_eq!(ring.enqueue_slice(b"abcdef"),6);
+        ring.dequeue_allocated(5);
+        assert_eq!(ring.enqueue_slice(b"gh"),2);
+        assert_eq!(ring.write_unallocated(2,b"xy"),2);
+        assert!(ring.grow_owned(16));
+        let mut live=[0;3];
+        assert_eq!(ring.read_allocated(0,&mut live),3);
+        assert_eq!(&live,b"fgh");
+        assert_eq!(ring.get_unallocated(2,2),b"xy");
+        assert_eq!(ring.capacity(),16);
+        assert_eq!(ring.len(),3);
+    }
 
     #[test]
     fn test_buffer_length_changes() {

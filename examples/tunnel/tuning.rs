@@ -185,14 +185,18 @@ impl Tuning {
 
     pub fn h2_window(self) -> u32 { self.h2_receive_bytes.unwrap_or(self.buffers.rx_bytes() as u32) }
 
-    pub fn socket(self) -> Socket<'static> {
-        let mut s = Socket::new_hosted(self.buffers);
+    pub fn socket(self) -> Socket<'static> { self.socket_with_admission(false) }
+    pub(super) fn socket_with_admission(self, pending: bool) -> Socket<'static> {
+        let mut s = if pending { Socket::new_hosted_pending(self.buffers) } else { Socket::new_hosted(self.buffers) };
         // Report the capacities of the actual allocated sockets when
         // transport diagnostics are enabled (not merely config requests).
         if std::env::var("QTCP_TX_STATS").as_deref() == Ok("1") {
-            eprintln!("QTCP_BUFFERS {{\"tx_bytes\":{},\"rx_bytes\":{}}}", s.send_capacity(), s.recv_capacity());
+            eprintln!("{} {{\"tx_bytes\":{},\"rx_bytes\":{}}}", if pending { "QTCP_PENDING_BUFFERS" } else { "QTCP_BUFFERS" }, s.send_capacity(), s.recv_capacity());
         }
-        let brutal = self.brutal;
+        let mut brutal = self.brutal;
+        if pending {
+            brutal.controlled_send_span = Some(brutal.controlled_send_span.unwrap_or_else(|| self.buffers.controlled_send_span()));
+        }
         #[cfg(feature = "repair-fec-experiment")]
         let production_fec = self.configured_fec();
         #[cfg(feature = "repair-fec-experiment")]

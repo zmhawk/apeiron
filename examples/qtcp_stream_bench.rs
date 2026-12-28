@@ -166,7 +166,10 @@ async fn main()->Result<(),Error>{
     }
     println!("QTCP_BUFFERS {{\"tx_bytes\":{},\"rx_bytes\":{}}}",config.tuning.buffers.tx_bytes(),config.tuning.buffers.rx_bytes());
     let blob=if dial{None}else{Some(fs::read(&args[2])?)};
-    let (_transport,dialer,mut inbound)=qtcp_stream::start_config(&config,config.local_ip,None)?;
+    let admission=if matches!(&config.tls,TlsConfig::Accept(_)) {
+        Some(qtcp_stream::AdmissionBudget::new(config.max_connections)?)
+    } else {None};
+    let (_transport,dialer,mut inbound)=qtcp_stream::start_config(&config,config.local_ip,None,admission)?;
     if dial {
         let (size,timing)=if timed {
             let (warm,measure)=args[3].split_once(',').ok_or("duration requires warmup,measure seconds")?;
@@ -203,7 +206,7 @@ async fn main()->Result<(),Error>{
             TlsConfig::Plain=>if timed{duration::serve(wire,&blob).await?}else{serve_data(wire,&blob,repeats).await?},
             TlsConfig::Accept(tls)=>{
                 let mut wire=tokio_rustls::TlsAcceptor::from(tls).accept(wire).await?;
-                wire.get_mut().0.authorize_peer();
+                wire.get_mut().0.authorize_peer()?;
                 if timed{duration::serve(wire,&blob).await?;}else{serve_data(wire,&blob,repeats).await?;}
             }
             _=>return Err("wrong TLS role".into())

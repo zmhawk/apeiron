@@ -227,6 +227,50 @@ impl Socket<'static> {
             SocketBuffer::new(alloc::vec![0; config.tx_bytes()]),
         )
     }
+
+    /// Accept a protected transport with small handshake buffers. The
+    /// eventual capacity determines window scaling, not advertised credit.
+    pub fn new_hosted_pending(config: HostedBufferConfig) -> Self {
+        const HANDSHAKE_BYTES: usize = 128 * 1024;
+        let initial = HostedBufferConfig {
+            rx_bytes: config.rx_bytes().min(HANDSHAKE_BYTES),
+            tx_bytes: config.tx_bytes().min(HANDSHAKE_BYTES),
+        };
+        let mut socket = Self::new_hosted(initial);
+        socket.hosted_pending = Some(config);
+        socket.remote_win_shift = handshake::receive_shift(
+            mem::size_of::<usize>() * 8 - config.rx_bytes().leading_zeros() as usize);
+        socket
+    }
+
+    /// Promote only after peer authentication. Preserve the existing
+    /// connection's sequence space, queued bytes and reassembly ranges.
+    pub fn promote_hosted(&mut self) -> bool {
+        let Some(config) = self.hosted_pending else { return true; };
+        if !matches!(self.state, State::Established | State::CloseWait)
+            || self.experimental_tiered_rx.is_some() || self.experimental_tiered_tx.is_some()
+            || self.lab_sparse_tx.is_some() || self.lab_owned_tx.is_some() {
+            return false;
+        }
+        let grew_rx = self.recv_capacity() < config.rx_bytes();
+        if !self.rx_buffer.grow_owned(config.rx_bytes())
+            || !self.tx_buffer.grow_owned(config.tx_bytes()) { return false; }
+        // Retired bytes formerly at the end of the old ring are no longer
+        // adjacent to the read cursor; never let FEC read them as history.
+        #[cfg(feature = "repair-fec-experiment")]
+        if grew_rx && let Some(history) = self.fec_ram_history.as_mut() {
+            history.floor = history.read;
+        }
+        if let Some(mature)=self.lab_mature.as_mut() {
+            if mature.payload_span_budget.is_some() { mature.provision_send_span(config.tx_bytes()); }
+        }
+        if let Some(delivery)=self.lab_delivery.as_mut() {
+            if delivery.payload_span_budget.is_some() { delivery.provision_send_span(config.tx_bytes()); }
+            if delivery.journal_budget.is_some() { delivery.configure_journal(config.tx_bytes()); }
+        }
+        self.hosted_pending = None;
+        true
+    }
 }
 
 pub use rx_lifecycle::{State,StreamReadAction,StreamWriteAction,StreamShutdownAction,DialAction};
@@ -1263,6 +1307,8 @@ pub struct Socket<'a> {
     experimental_tiered_tx: Option<crate::storage::experimental_payload::tx::TxQueue>,
     #[cfg(feature = "std")]
     experimental_tiered_rx: Option<crate::storage::experimental_payload::rx::RxQueue>,
+    #[cfg(feature = "std")]
+    hosted_pending: Option<HostedBufferConfig>,
     rx_buffer: SocketBuffer<'a>,
     rx_lifetime: rx_lifecycle::Lifecycle,
     tx_buffer: SocketBuffer<'a>,
@@ -1448,6 +1494,8 @@ impl<'a> Socket<'a> {
             experimental_tiered_tx: None,
             #[cfg(feature = "std")]
             experimental_tiered_rx: None,
+            #[cfg(feature = "std")]
+            hosted_pending: None,
             tx_buffer,
             #[cfg(feature = "alloc")]
             lab_owned_tx: None,
@@ -1871,7 +1919,7 @@ impl<'a> Socket<'a> {
 
     fn reset(&mut self) {
         let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.recv_capacity().leading_zeros() as usize;
+            mem::size_of::<usize>() * 8 - self.receive_scale_capacity().leading_zeros() as usize;
 
         self.state = State::Closed;
         self.timer = Timer::new();
@@ -2070,7 +2118,7 @@ impl<'a> Socket<'a> {
 
     /// Negotiate every peer option afresh from this SYN and local policy.
     fn apply_syn_options(&mut self,repr:&TcpRepr<'_>) {
-        let bits=mem::size_of::<usize>()*8-self.recv_capacity().leading_zeros() as usize;
+        let bits=mem::size_of::<usize>()*8-self.receive_scale_capacity().leading_zeros() as usize;
         #[cfg(feature="alloc")]
         let controlled=self.qtcp_sack_span.is_some();
         #[cfg(not(feature="alloc"))]
@@ -2406,6 +2454,11 @@ impl<'a> Socket<'a> {
         #[cfg(feature = "std")]
         if let Some(q)=&self.experimental_tiered_rx{return q.capacity()}
         self.rx_buffer.capacity()
+    }
+    fn receive_scale_capacity(&self) -> usize {
+        #[cfg(feature = "std")]
+        if let Some(config) = self.hosted_pending { return config.rx_bytes(); }
+        self.recv_capacity()
     }
     #[inline]
     fn rx_len(&self)->usize{
@@ -8598,6 +8651,32 @@ mod test {
             assert_eq!(s1.remote_win_len, s2.remote_win_len, "remote_win_len");
             assert_eq!(s1.timer, s2.timer, "timer");
         }};
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn hosted_buffer_promotion_preserves_window_scale_and_queued_bytes() {
+        let capacity=HostedBufferConfig::new(256*1024*1024,256*1024*1024).unwrap();
+        let mut s=Socket::new_hosted_pending(capacity);
+        assert_eq!(s.recv_capacity(),128*1024);
+        assert_eq!(s.send_capacity(),128*1024);
+        let shift=s.remote_win_shift;
+        assert!(shift>=12);
+        assert!(!s.promote_hosted());
+        s.listen(41000).unwrap();
+        assert_eq!(s.remote_win_shift,shift);
+        s.state=State::Established;
+        assert_eq!(s.rx_buffer.enqueue_slice(b"tls pending"),11);
+        assert_eq!(s.rx_buffer.write_unallocated(2,b"ooo"),3);
+        assert_eq!(s.tx_buffer.enqueue_slice(b"tls reply"),9);
+        assert!(s.promote_hosted());
+        assert_eq!(s.remote_win_shift,shift);
+        assert_eq!(s.recv_capacity(),capacity.rx_bytes());
+        assert_eq!(s.send_capacity(),capacity.tx_bytes());
+        assert_eq!(s.rx_buffer.get_allocated(0,11),b"tls pending");
+        assert_eq!(s.rx_buffer.get_unallocated(2,3),b"ooo");
+        assert_eq!(s.tx_buffer.get_allocated(0,9),b"tls reply");
+        assert!(s.promote_hosted());
     }
 
     fn socket() -> TestSocket {

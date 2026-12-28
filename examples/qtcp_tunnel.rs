@@ -273,7 +273,7 @@ mod linux {
                 TlsConfig::Accept(config) => {
                     let mut tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
                     let routing = permissions::authorize(permissions.as_ref(), tls.get_ref().1.peer_certificates(), routing)?;
-                    tls.get_mut().0.authorize_peer();
+                    tls.get_mut().0.authorize_peer()?;
                     let target = match tcp_route(&mut tls, &routing).await? {
                         Egress::Fixed(target) => target,
                         Egress::Reverse(broker) => {
@@ -303,7 +303,7 @@ mod linux {
                 let mut tls = timeout(SETUP, TlsAcceptor::from(config).accept(io)).await??;
                 verify_alpn(protocol, tls.get_ref().1.alpn_protocol())?;
                 let routing = permissions::authorize(permissions.as_ref(), tls.get_ref().1.peer_certificates(), routing)?;
-                tls.get_mut().0.authorize_peer();
+                tls.get_mut().0.authorize_peer()?;
                 http2::accept(
                     tls,
                     routing,
@@ -376,13 +376,16 @@ mod linux {
             }
         }
         let is_dial = config.mode == Mode::Dial;
-        let accept_slots=config.dual_stack.then(||Arc::new(Semaphore::new(config.max_connections)));
+        let admission_budget=if matches!(&config.tls,TlsConfig::Accept(_)) {
+            Some(qtcp_stream::AdmissionBudget::new(config.max_connections)?)
+        } else {None};
+        let accept_slots=(config.dual_stack && admission_budget.is_none()).then(||Arc::new(Semaphore::new(config.max_connections)));
         let local_ips=config.local_ips().collect::<Vec<_>>();
         let (_transport, dialer, mut inbound) = qtcp_stream::start_config(
-            &config, local_ips[0], accept_slots.clone(),
+            &config, local_ips[0], accept_slots.clone(), admission_budget.clone(),
         )?;
         let mut second_listener=if let Some(&ip)=local_ips.get(1) {
-            Some(qtcp_stream::start_config(&config, ip, accept_slots)?)
+            Some(qtcp_stream::start_config(&config, ip, accept_slots, admission_budget)?)
         } else {None};
         eprintln!("qtcp_tunnel [{group}] {:?} {:?}: local={} peer={} port={}, interface={}, TLS={}, services={}, forwards={}",
             config.protocol, config.mode, if config.dual_stack {"0.0.0.0 + ::".to_string()}else{config.local_ip.to_string()},
