@@ -1,6 +1,6 @@
 //! TLS 1.3 RFC 7250 raw public keys, pinned by SHA-256 of DER SPKI.
 //! Pins authorize identities; rustls verifies the signed handshake transcript.
-use super::{key, Error, TlsConfig};
+use super::{key, provider, Error, TlsConfig};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use ring::{digest, rand::{SecureRandom, SystemRandom}, signature::Ed25519KeyPair};
 use rustls::{
@@ -43,7 +43,6 @@ impl<'de> Deserialize<'de> for Fingerprint {
     }
 }
 
-fn provider()->Arc<CryptoProvider>{Arc::new(crypto::ring::default_provider())}
 fn identity_from_key(provider:&CryptoProvider,path:&str)->Result<Arc<CertifiedKey>,Error>{
     let signing=provider.key_provider.load_private_key(key(path)?)?;
     let spki=signing.public_key().ok_or("private key provider cannot export public key")?;
@@ -228,6 +227,14 @@ mod tests {
         let spki=CertificateDer::from(key.public_key().unwrap().as_ref().to_vec());
         Arc::new(CertifiedKey::new(vec![spki],key))
     }
+    fn p256_identity()->Arc<CertifiedKey>{
+        let der=ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,&SystemRandom::new()).unwrap();
+        let key=provider().key_provider.load_private_key(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(der.as_ref().to_vec()).into()).unwrap();
+        let spki=CertificateDer::from(key.public_key().unwrap().as_ref().to_vec());
+        Arc::new(CertifiedKey::new(vec![spki],key))
+    }
     fn fp(c:&CertifiedKey)->Fingerprint{Fingerprint::from_spki(c.cert[0].as_ref())}
     async fn handshake(c:ClientConfig,s:ServerConfig)->(std::io::Result<tokio_rustls::client::TlsStream<tokio::io::DuplexStream>>,
         std::io::Result<tokio_rustls::server::TlsStream<tokio::io::DuplexStream>>){
@@ -281,12 +288,40 @@ mod tests {
             let server=accept_config(provider(),b.clone(),BTreeSet::from([fp(&a)]),h2).unwrap();
             let (c,s)=handshake(client,server).await;
             let mut c=c.unwrap();let mut s=s.unwrap();
+            assert_eq!(c.get_ref().1.negotiated_key_exchange_group().unwrap().name(),rustls::NamedGroup::X25519MLKEM768);
+            assert_eq!(s.get_ref().1.negotiated_key_exchange_group().unwrap().name(),rustls::NamedGroup::X25519MLKEM768);
             assert_eq!(c.get_ref().1.peer_certificates().unwrap()[0],b.cert[0]);
             assert_eq!(s.get_ref().1.peer_certificates().unwrap()[0],a.cert[0]);
             assert_eq!(c.get_ref().1.alpn_protocol(),h2.then_some(b"h2".as_slice()));
             assert_eq!(s.get_ref().1.alpn_protocol(),h2.then_some(b"h2".as_slice()));
             c.write_all(b"rpk mutual").await.unwrap();c.flush().await.unwrap();
             let mut got=[0;10];s.read_exact(&mut got).await.unwrap();assert_eq!(&got,b"rpk mutual");
+        }
+    }
+    #[tokio::test]
+    async fn hybrid_key_exchange_preserves_ed25519_and_p256_peer_identities() {
+        let ed=random_identity();let p256=p256_identity();
+        for (a,b) in [(ed.clone(),p256.clone()),(p256.clone(),ed.clone())] {
+            let (c,s)=handshake(dial_config(provider(),a.clone(),fp(&b),true).unwrap(),
+                accept_config(provider(),b.clone(),BTreeSet::from([fp(&a)]),true).unwrap()).await;
+            let (c,s)=(c.unwrap(),s.unwrap());
+            assert_eq!(c.get_ref().1.negotiated_key_exchange_group().unwrap().name(),rustls::NamedGroup::X25519MLKEM768);
+            assert_eq!(s.get_ref().1.negotiated_key_exchange_group().unwrap().name(),rustls::NamedGroup::X25519MLKEM768);
+            assert_eq!(c.get_ref().1.peer_certificates().unwrap()[0],b.cert[0]);
+            assert_eq!(s.get_ref().1.peer_certificates().unwrap()[0],a.cert[0]);
+        }
+    }
+    #[tokio::test]
+    async fn hybrid_key_exchange_rejects_classical_only_peers() {
+        let a=random_identity();let b=random_identity();
+        let mut classical=crypto::aws_lc_rs::default_provider();
+        classical.kx_groups=vec![crypto::aws_lc_rs::kx_group::X25519,
+            crypto::aws_lc_rs::kx_group::SECP256R1,crypto::aws_lc_rs::kx_group::SECP384R1];
+        let classical=Arc::new(classical);
+        for (client_provider,server_provider) in [(provider(),classical.clone()),(classical.clone(),provider())] {
+            let (c,s)=handshake(dial_config(client_provider,a.clone(),fp(&b),false).unwrap(),
+                accept_config(server_provider,b.clone(),BTreeSet::from([fp(&a)]),false).unwrap()).await;
+            assert!(c.is_err()&&s.is_err(),"classical-only key exchange must fail");
         }
     }
     #[tokio::test]

@@ -1,6 +1,7 @@
 //! Shared TLS configuration for the fixed-target tunnel examples.
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
+    crypto::{CryptoProvider, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     server::WebPkiClientVerifier,
 };
@@ -13,6 +14,13 @@ pub enum TlsConfig {
     Accept(Arc<ServerConfig>),
 }
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Controlled tunnel peers always negotiate the hybrid post-quantum group.
+fn provider() -> Arc<CryptoProvider> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
+    Arc::new(provider)
+}
 
 pub(super) fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>, Error> {
     let certs = rustls_pemfile::certs(&mut BufReader::new(File::open(path)?))
@@ -44,7 +52,7 @@ impl TlsConfig {
             _ if h2 => args,
             _ => return Err("TCP tunnel requires --tls credentials or explicit --plaintext".into()),
         };
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = provider();
         match (dial, args) {
             (true, [ca, name, client @ ..]) => {
                 let builder = ClientConfig::builder_with_provider(provider)

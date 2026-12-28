@@ -109,7 +109,7 @@ TCP 维持待用 qtcp/TLS 连接；H2 在已有会话上维持待用 CONNECT 流
 
 ## 公钥指纹与客户端权限
 
-默认使用 TLS 1.3 Raw Public Key（RFC 7250）双向认证，无需 CA 或 X.509 证书。双方预先信任对端公钥的 SHA-256 指纹（对 DER SubjectPublicKeyInfo 计算，格式 `SHA256:<无填充 Base64>`），TLS 握手验证私钥持有证明，不使用域名、来源 IP 或首次连接自动信任。需要查看已有 PEM 私钥或公钥的指纹时，运行 `qtcp_tunnel fingerprint key.pem`。
+TLS 1.3 固定使用 X25519MLKEM768 混合后量子密钥交换。默认使用 TLS 1.3 Raw Public Key（RFC 7250）双向认证，无需 CA 或 X.509 证书。双方预先信任对端公钥的 SHA-256 指纹（对 DER SubjectPublicKeyInfo 计算，格式 `SHA256:<无填充 Base64>`），TLS 握手验证私钥持有证明，不使用域名、来源 IP 或首次连接自动信任。需要查看已有 PEM 私钥或公钥的指纹时，运行 `qtcp_tunnel fingerprint key.pem`。
 
 服务端 `[clients.NAME].fingerprint` 绑定客户端身份与授权服务；客户端 `[peers.NAME.tls].server_fingerprint` 固定服务端公钥。重复公钥身份、未知公钥、错误私钥和越权服务均拒绝；空 `[clients]` 拒绝所有客户端。更换私钥时须同步更新对端指纹。默认私钥为配置文件同目录的 `qtcp.key`，可用 `tls.key` 指定其他相对或绝对路径；缺失时自动生成，已有损坏或不可读密钥不会被覆盖。私钥和 FEC 密钥不得提交版本库。
 

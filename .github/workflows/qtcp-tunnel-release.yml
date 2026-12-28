@@ -100,7 +100,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools make gcc binutils
+          sudo apt-get install -y --no-install-recommends musl-tools make gcc binutils cmake
           rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
           rustup default "$RUST_VERSION"
           target_env=${TARGET//-/_}

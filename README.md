@@ -72,7 +72,7 @@ qtcp 使用生产默认调优，对照采用相同缓冲区容量。每个工况
 ## 使用
 
 - [Rust 库接入与配置](CONFIGURATION.md)
-- [qtcp Tunnel 示例](examples/TUNNELS.md)：透明 TCP 与 HTTP/2 CONNECT 固定目标转发，默认使用 TLS 1.3 双向公钥认证及服务访问控制。
+- [qtcp Tunnel 示例](examples/TUNNELS.md)：透明 TCP 与 HTTP/2 CONNECT 固定目标转发，默认使用 TLS 1.3 混合后量子密钥交换、双向公钥认证及服务访问控制。
 - [EasyTier 组网示例](examples/easytier/README.md)。
 - [实验工具与复测](tools/rust-tcp-sender/README.md)
 

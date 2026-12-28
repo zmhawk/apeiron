@@ -28,7 +28,7 @@ libc = "0.2"
 log = "0.4"
 rand = "0.8"
 ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 smoltcp = { path = "../.." }
@@ -50,4 +50,4 @@ tikv-jemallocator = { version = "0.8", default-features = false }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(qtcp_verus)'] }
 
 [dev-dependencies]
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
