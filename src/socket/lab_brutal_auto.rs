@@ -6,6 +6,53 @@ use super::{Instant, lab_delivery::RateSample};
 pub(super) mod smart_math;
 
 const BW_ROUNDS: usize = 10;
+// On a sub-millisecond path a train's compressed ACKs can look several
+// times faster than sustained delivery. Retain normal RTT-based sampling
+// on WAN paths; aggregate local-path delivery over a real time interval.
+const SHORT_RATE_WINDOW_US: u64 = 10_000;
+// Wall-clock time constant, not a rate ceiling. Update every ten ms.
+const SHORT_SMOOTH_TAU_US: u64 = 50_000;
+
+#[derive(Debug, Default)]
+struct ShortRateWindow {
+    baseline: Option<(Instant, u64)>,
+    last: Option<Instant>,
+    demand: bool,
+    smoothed: u64,
+}
+impl ShortRateWindow {
+    fn sample(&mut self, now: Instant, delivered: u64, mut sample: RateSample,
+        app_limited: bool) -> Option<RateSample> {
+        let gap = self.last.map(|last| now.total_micros() as i128 - last.total_micros() as i128);
+        self.last=Some(now);
+        if gap.is_some_and(|gap| gap<0 || gap>i128::from(SHORT_RATE_WINDOW_US*4)) {
+            self.baseline=None;
+            self.demand=false;
+        }
+        let (at,prior)=*self.baseline.get_or_insert((now,delivered));
+        self.demand |= !app_limited;
+        let elapsed=now.total_micros() as i128 - at.total_micros() as i128;
+        if elapsed<i128::from(SHORT_RATE_WINDOW_US) || delivered<prior {return None;}
+        self.baseline=Some((now,delivered));
+        let elapsed=elapsed as u64;
+        let rate=smart_math::scaled(delivered-prior,8_000_000,elapsed);
+        sample.prior=prior;
+        sample.app_limited=!core::mem::take(&mut self.demand);
+        // App-limited and intentionally drained intervals must not lower
+        // capacity, nor may a compressed idle-tail burst increase history.
+        if !sample.app_limited && rate!=0 {
+            if self.smoothed==0 {self.smoothed=rate;}
+            else {
+                let duration=elapsed.min(SHORT_SMOOTH_TAU_US) as u128;
+                let tau=SHORT_SMOOTH_TAU_US as u128;
+                self.smoothed=((self.smoothed as u128*tau+rate as u128*duration)/(tau+duration)) as u64;
+            }
+        }
+        sample.bps=self.smoothed;
+        Some(sample)
+    }
+}
+
 const STARTUP_GAIN: u64 = 2885;
 const GAIN_UNIT: u64 = 1000;
 const CYCLE_GAIN: [u64; 8] = [1250, 750, 1000, 1000, 1000, 1000, 1000, 1000];
@@ -85,6 +132,7 @@ pub(super) struct AutoRate {
     pub config: Config,
     pub target: u64,
     wire_cost: WireCost,
+    short_rate: ShortRateWindow,
     startup_floor: u64,
     starting_peak: u64,
     phase: Phase,
@@ -113,6 +161,7 @@ impl AutoRate {
             config,
             target: config.initial,
             wire_cost: WireCost::default(),
+            short_rate: ShortRateWindow::default(),
             startup_floor: config.initial,
             starting_peak: config.historical_bps,
             phase: Phase::Startup,
@@ -178,6 +227,8 @@ impl AutoRate {
     }
 
     fn bw(&self) -> u64 {
+        // Preserve the existing recent-peak model, but short-path
+        // inputs now represent smoothed unique delivery, not ACK bursts.
         smart_math::max_rate(&self.recent)
     }
 
@@ -209,7 +260,16 @@ impl AutoRate {
     }
 
     pub fn observe(&mut self, now: Instant, f: Feedback) {
-        let s = f.sample;
+        let mut s = f.sample;
+        if f.transport_rtt_us != 0 && f.transport_rtt_us < SHORT_RATE_WINDOW_US {
+            let app_limited=s.app_limited || matches!(self.phase,Phase::Drain | Phase::ProbeBw(1));
+            match self.short_rate.sample(now,f.delivered,s,app_limited) {
+                Some(sample)=>s=sample,
+                None=>{self.drain_on_ack(now,f.flight,f.transport_rtt_us,f.lost);return;}
+            }
+        } else {
+            self.short_rate=ShortRateWindow::default();
+        }
         if s.bps == 0 {
             self.drain_on_ack(now,f.flight,f.transport_rtt_us,f.lost);
             return;
@@ -247,7 +307,7 @@ impl AutoRate {
         }
 
         let before_bw = self.bw();
-        if smart_math::record_sample(&mut self.recent,self.round,&mut self.remembered_peak,
+        if !(self.short_rate.smoothed!=0 && app_limited) && smart_math::record_sample(&mut self.recent,self.round,&mut self.remembered_peak,
             &mut self.round_peak,before_bw,s.bps,app_limited) {
             self.samples=self.samples.saturating_add(1);
         }
@@ -257,7 +317,14 @@ impl AutoRate {
         let bdp = Self::scaled(bw, self.min_rtt_us, 8_000_000);
         let probe_rate = Self::scaled(bw, CYCLE_GAIN[0], GAIN_UNIT);
         let use_remembered_peak = self.remembered_peak > probe_rate;
-        let one_rtt=smart_math::one_rtt(now.total_micros(),self.phase_at.map(|at|at.total_micros()),self.min_rtt_us);
+        // A short path's filtered estimate cannot observe a sub-window
+        // probe. Allow the up-probe to persist through the smoothing horizon;
+        // BDP still uses the real transport RTT, and queue pressure can end
+        // the probe immediately via observe_path.
+        let observation_us=if self.phase==Phase::ProbeBw(0) && self.short_rate.smoothed!=0 {
+            self.min_rtt_us.max(SHORT_SMOOTH_TAU_US)
+        } else {self.min_rtt_us};
+        let one_rtt=smart_math::one_rtt(now.total_micros(),self.phase_at.map(|at|at.total_micros()),observation_us);
         let probe_bdp=if self.phase==Phase::ProbeBw(0) && one_rtt {
             Self::scaled(bdp,CYCLE_GAIN[0],GAIN_UNIT)
         } else {0};
@@ -320,6 +387,63 @@ mod tests {
             lost:0,
         }
     }
+    #[test]
+    fn short_path_uses_elapsed_unique_delivery_not_compressed_ack_peak() {
+        let mut a=auto();
+        a.set_phase(Phase::ProbeBw(2),Instant::ZERO,0);
+        let mut f=feedback(0,8_000_000_000,false,0);
+        f.transport_rtt_us=500;
+        a.observe(Instant::ZERO,f);
+        for i in 1..10 {
+            f.delivered=1000+i*250_000;
+            a.observe(Instant::from_millis(i as i64),f);
+        }
+        assert_eq!(a.bw(),0);
+        f.delivered=2_501_000;
+        a.observe(Instant::from_millis(10),f);
+        assert_eq!(a.bw(),2_000_000_000);
+    }
+
+    #[test]
+    fn short_path_smooth_rate_tracks_sustained_delivery_not_spikes_or_idle() {
+        let mut w=ShortRateWindow::default();
+        let f=feedback(0,1,false,0);
+        assert!(w.sample(Instant::ZERO,0,f.sample,false).is_none());
+        let update=|w:&mut ShortRateWindow,ms,delivered,app| {
+            w.sample(Instant::from_millis(ms),delivered,f.sample,app).unwrap().bps
+        };
+        assert_eq!(update(&mut w,10,2_500_000,false),2_000_000_000);
+        // 10 Gbps compressed confirmation burst raises EMA, not max.
+        let peak=update(&mut w,20,15_000_000,false);
+        assert!(peak>2_000_000_000 && peak<4_000_000_000);
+        assert_eq!(update(&mut w,30,15_010_000,true),peak);
+        // A sustained 2 Gbps rate returns toward the true observation.
+        let settled=update(&mut w,40,17_510_000,false);
+        assert!(settled<peak && settled>2_000_000_000);
+    }
+
+    #[test]
+    fn short_probe_observes_through_smoothing_horizon_and_keeps_real_bdp() {
+        let mut a=auto();
+        a.set_phase(Phase::ProbeBw(0),Instant::ZERO,0);
+        let mut f=feedback(0,2_000_000_000,false,1_000_000);
+        f.transport_rtt_us=500;
+        a.observe(Instant::ZERO,f);
+        for ms in [10,20,30,40] {
+            f.delivered=1000+ms as u64*250_000;
+            f.lost=1;
+            a.observe(Instant::from_millis(ms),f);
+            assert_eq!(a.phase,Phase::ProbeBw(0));
+            assert_eq!(a.min_rtt_us,500);
+        }
+        f.delivered=12_501_000;
+        a.observe(Instant::from_millis(50),f);
+        assert_eq!(a.phase,Phase::ProbeBw(1));
+        a.set_phase(Phase::ProbeBw(0),Instant::from_millis(60),1);
+        a.observe_path(Instant::from_millis(61),13_000_000,14_000_000,500,1400,7_000,1);
+        assert_eq!(a.phase,Phase::ProbeBw(1));
+    }
+
     #[test]
     fn actual_wire_cost_converts_payload_without_modifying_history_or_bdp() {
         let mut a=auto();
