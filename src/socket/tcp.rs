@@ -169,7 +169,7 @@ pub struct HostedBufferConfig {
 #[cfg(feature = "std")]
 impl HostedBufferConfig {
     pub const DEFAULT_RX_BYTES: usize = 256 * 1024 * 1024;
-    pub const DEFAULT_TX_BYTES: usize = 128 * 1024 * 1024;
+    pub const DEFAULT_TX_BYTES: usize = 256 * 1024 * 1024;
     pub const MAX_CONTROLLED_SEND_SPAN: usize = MAX_CONTROLLED_SEND_SPAN;
 
     /// Create an explicit asymmetric buffer configuration, in bytes.
@@ -188,7 +188,7 @@ impl HostedBufferConfig {
     pub const fn tx_bytes(self) -> usize { self.tx_bytes }
 
     /// Logical send span for the mandatory controlled receipt contract.
-    /// It is 256 MiB by default and does not allocate additional payload storage.
+    /// It is 384 MiB by default and does not allocate additional payload storage.
     pub fn controlled_send_span(self) -> usize {
         default_controlled_send_span(self.tx_bytes, self.rx_bytes)
     }

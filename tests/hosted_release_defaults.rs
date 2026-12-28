@@ -31,14 +31,14 @@ fn hosted_receive_reassembly_keeps_wan_ranges_without_build_overrides() {
 
 #[cfg(feature = "socket-tcp")]
 #[test]
-fn hosted_tcp_receive_and_transmit_defaults_are_asymmetric() {
+fn hosted_tcp_receive_and_transmit_defaults_and_asymmetric_overrides() {
     use smoltcp::socket::tcp::{HostedBufferConfig, Socket, SocketBuffer};
 
     let defaults = HostedBufferConfig::default();
-    assert_eq!(defaults.controlled_send_span(), 256 * 1024 * 1024);
+    assert_eq!(defaults.controlled_send_span(), 384 * 1024 * 1024);
     let s = Socket::new_hosted(defaults);
     assert_eq!(s.recv_capacity(), 256 * 1024 * 1024);
-    assert_eq!(s.send_capacity(), 128 * 1024 * 1024);
+    assert_eq!(s.send_capacity(), 256 * 1024 * 1024);
 
     let config = HostedBufferConfig::new(2 * 1024 * 1024, 1024 * 1024).unwrap();
     let s = Socket::new_hosted(config);
