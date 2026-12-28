@@ -854,6 +854,20 @@ impl TransportGuard {
     fn detach(mut self) {
         let _ = self.worker.take();
     }
+    /// Wait for natural retirement after the final dialer and stream have
+    /// gone away, including FIN retransmissions and TIME-WAIT. Cancellation
+    /// still drops the guard and stops the reactor before its firewall owner.
+    pub(super) async fn finish(mut self) -> io::Result<()> {
+        if let Some(worker)=self.worker.as_ref() {
+            while !worker.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        if let Some(worker)=self.worker.take() {
+            worker.join().map_err(|_|io::Error::other("qtcp worker panicked"))?;
+        }
+        Ok(())
+    }
 }
 #[cfg(test)]
 pub fn start(dial: bool, interface: &str, local: IpAddr, peer: Option<IpAddr>, port: u16, limit: usize,
@@ -879,14 +893,21 @@ pub(super) fn start_with_shared_listener_limit(
 pub(super) fn start_punch(
     interface:&str,local:std::net::SocketAddr,remote:std::net::SocketAddr,tuning:Tuning,
 ) -> Result<Dialer,Error> {
+    let (guard,dialer)=start_punch_scoped(interface,local,remote,tuning)?;
+    guard.detach();
+    Ok(dialer)
+}
+
+pub(super) fn start_punch_scoped(
+    interface:&str,local:std::net::SocketAddr,remote:std::net::SocketAddr,tuning:Tuning,
+) -> Result<(TransportGuard,Dialer),Error> {
     if local.port()==0 || local.ip().is_unspecified() || local.is_ipv4()!=remote.is_ipv4() {
         return Err("invalid simultaneous-open local endpoint".into());
     }
     let (guard,dialer,accepted)=start_inner(true,interface,local.ip(),Some(remote.ip()),remote.port(),
         1,tuning,false,None,None,None,Some(local.port()))?;
-    guard.detach();
     drop(accepted);
-    Ok(dialer)
+    Ok((guard,dialer))
 }
 
 pub(super) fn start_config(config: &Settings, local: IpAddr, accept_slots: Option<Arc<Semaphore>>)

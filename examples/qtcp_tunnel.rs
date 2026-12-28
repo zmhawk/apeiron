@@ -38,6 +38,9 @@ mod http2;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/qtcp_stream.rs"]
 mod qtcp_stream;
+#[cfg(target_os = "linux")]
+#[path = "tunnel/punch.rs"]
+mod punch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/permissions.rs"]
 mod permissions;
@@ -515,6 +518,18 @@ mod linux {
     #[tokio::main(flavor = "current_thread")]
     pub async fn run() -> Result<(), Error> {
         let args: Vec<_> = std::env::args().skip(1).collect();
+        #[cfg(target_os = "linux")]
+        if let [command,path] = args.as_slice()
+            && matches!(command.as_str(),"punch"|"punch-coordinator")
+        {
+            let mut term=signal(SignalKind::terminate())?;
+            let mut interrupt=signal(SignalKind::interrupt())?;
+            return tokio::select! {
+                result=super::punch::run(command,Path::new(path))=>result,
+                _=term.recv()=>Ok(()),
+                _=interrupt.recv()=>Ok(()),
+            };
+        }
         let groups = match args.as_slice() {
             [flag] if flag == "--print-default-buffers" => {
                 let b = Tuning::default().buffers;
@@ -526,6 +541,8 @@ mod linux {
             [flag, path] if flag == "-c" || flag == "--config" => Settings::load_all(Path::new(path))?,
             [flag] if flag == "-h" || flag == "--help" => {
                 println!("Usage: qtcp_tunnel -c config.toml\n       qtcp_tunnel keygen key.pem\n       qtcp_tunnel fingerprint key.pem\nSee examples/TUNNELS.md. The legacy positional invocation is still supported.");
+                #[cfg(target_os = "linux")]
+                println!("Experimental: qtcp_tunnel punch-coordinator coordinator.toml\n              qtcp_tunnel punch peer.toml\nSee examples/tunnel/PUNCH.md.");
                 return Ok(());
             }
             [] => Settings::load_all(Path::new("qtcp.toml"))?,
