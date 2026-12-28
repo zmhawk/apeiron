@@ -58,7 +58,7 @@ jobs:
           retention-days: 7
 
   build:
-    name: Build Linux ${{ matrix.arch }} (musl)
+    name: Build ${{ matrix.os }} ${{ matrix.arch }}
     needs: resolve
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
@@ -66,15 +66,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
+          - os: linux
+            arch: amd64
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-          - arch: arm64
+          - os: linux
+            arch: arm64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
+          - os: macos
+            arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - os: macos
+            arch: amd64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
     env:
       TARGET: ${{ matrix.target }}
       ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.os }}
       SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -85,6 +96,7 @@ jobs:
         with:
           name: tunnel-cargo-lock
       - name: Install Rust and native musl toolchain
+        if: matrix.os == 'linux'
         shell: bash
         run: |
           sudo apt-get update
@@ -109,6 +121,11 @@ jobs:
             musl-gcc -O3 -static -mno-outline-atomics "$RUNNER_TEMP/atomic-probe.c" -o "$RUNNER_TEMP/atomic-probe"
             "$RUNNER_TEMP/atomic-probe"
           fi
+      - name: Install Rust on macOS
+        if: matrix.os == 'macos'
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup default "$RUST_VERSION"
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: 'v0.16.0'
@@ -121,6 +138,12 @@ jobs:
           key: qtcp-tunnel-${{ matrix.target }}
           cache-targets: true
           cache-bin: false
+      - name: Verify macOS tunnel tests
+        if: matrix.os == 'macos'
+        env:
+          RUST_MIN_STACK: '33554432'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: rustup run "$RUST_VERSION" cargo test --locked --target "$TARGET" --example qtcp_tunnel --features phy-linux-tcp,repair-fec -- --test-threads=2
       - name: Build production tunnel
         run: rustup run "$RUST_VERSION" cargo build --locked --release --target "$TARGET" --example qtcp_tunnel --features phy-linux-tcp,repair-fec
       - name: Verify and package
@@ -128,16 +151,21 @@ jobs:
         run: |
           binary="target/$TARGET/release/examples/qtcp_tunnel"
           file "$binary"
-          headers=$(readelf -l "$binary")
-          if grep -q 'Requesting program interpreter' <<< "$headers"; then
-            echo "Expected a standalone musl binary" >&2
-            exit 1
+          if [[ "$PLATFORM" == linux ]]; then
+            headers=$(readelf -l "$binary")
+            if grep -q 'Requesting program interpreter' <<< "$headers"; then
+              echo "Expected a standalone musl binary" >&2
+              exit 1
+            fi
+          else
+            codesign --verify "$binary" || codesign --force --sign - "$binary"
+            codesign --verify "$binary"
           fi
           "$binary" --help
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           test "$("$binary" keygen "$tmp/qtcp.key")" = "$("$binary" fingerprint "$tmp/qtcp.key")"
-          package="qtcp_tunnel-linux-$ARCH"
+          package="qtcp_tunnel-$PLATFORM-$ARCH"
           mkdir -p "$tmp/$package" dist
           install -m 755 "$binary" "$tmp/$package/qtcp_tunnel"
           install -m 644 examples/tunnel/configs/{server,client}.toml LICENSE-0BSD.txt Cargo.lock "$tmp/$package/"
@@ -146,7 +174,7 @@ jobs:
           tar -C "$tmp" -czf "dist/$package.tar.gz" "$package"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: qtcp-tunnel-linux-${{ matrix.arch }}
+          name: qtcp-tunnel-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -169,14 +197,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: qtcp-tunnel-linux-*
+          pattern: qtcp-tunnel-*-*
           path: dist
           merge-multiple: true
       - name: Verify release content and publish
         shell: bash
         run: |
           cd dist
-          files=(qtcp_tunnel-linux-amd64.tar.gz qtcp_tunnel-linux-arm64.tar.gz)
+          files=(qtcp_tunnel-linux-amd64.tar.gz qtcp_tunnel-linux-arm64.tar.gz qtcp_tunnel-macos-amd64.tar.gz qtcp_tunnel-macos-arm64.tar.gz)
           sha256sum "${files[@]}" > SHA256SUMS
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag="$GITHUB_REF_NAME"
@@ -198,9 +226,9 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             # Never replace an existing version's artifacts on a rerun.
             existing=$(gh release view "$tag" --json isDraft,assets)
-            jq -e '.isDraft == false and ([.assets[].name] | contains(["qtcp_tunnel-linux-amd64.tar.gz","qtcp_tunnel-linux-arm64.tar.gz","SHA256SUMS"]))' <<< "$existing" >/dev/null
+            jq -e '.isDraft == false and ([.assets[].name] | contains(["qtcp_tunnel-linux-amd64.tar.gz","qtcp_tunnel-linux-arm64.tar.gz","qtcp_tunnel-macos-amd64.tar.gz","qtcp_tunnel-macos-arm64.tar.gz","SHA256SUMS"]))' <<< "$existing" >/dev/null
             echo "Release $tag already exists with all required assets."
           else
             gh release create "$tag" "${files[@]}" SHA256SUMS --verify-tag \
-              --title "$tag" --notes "qtcp Tunnel (Linux amd64 / arm64, musl). Source: $SOURCE_COMMIT" "${args[@]}"
+              --title "$tag" --notes "qtcp Tunnel (Linux amd64 / arm64 musl, macOS amd64 / arm64). Source: $SOURCE_COMMIT" "${args[@]}"
           fi

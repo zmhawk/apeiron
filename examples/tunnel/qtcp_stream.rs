@@ -1,9 +1,14 @@
 //! In-process AsyncRead/AsyncWrite adapter over qtcp sockets.
 //! The qtcp device thread drives the protocol; applications read/write the
 //! socket buffers directly. No loopback TCP relay or additional byte queue.
+#[cfg(target_os = "linux")]
+use std::os::fd::FromRawFd;
+#[cfg(target_os = "linux")]
+use smoltcp::phy::{LinuxTcpDevice as HostTcpDevice, LinuxTcpPorts as HostTcpPorts};
+#[cfg(target_os = "macos")]
+use super::macos_device::{MacTcpDevice as HostTcpDevice, MacTcpPorts as HostTcpPorts};
 use smoltcp::{
     iface::{Config, Interface, PollResult, SocketHandle, SocketSet},
-    phy::{LinuxTcpDevice, LinuxTcpPorts},
     socket::tcp::{Socket, State, StreamReadAction, StreamWriteAction, StreamShutdownAction, DialAction},
     time::{Instant},
     wire::{HardwareAddress, IpAddress, IpCidr},
@@ -18,7 +23,7 @@ use std::{
     collections::BTreeMap,
     io::{self, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd},
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -138,6 +143,8 @@ impl std::task::Wake for SocketReadReady {
 }
 struct Notify {
     fd: OwnedFd,
+    #[cfg(target_os = "macos")]
+    write_fd: OwnedFd,
     pending: AtomicBool,
     app_waiters: AtomicUsize,
     storage_read_ready: AtomicBool,
@@ -150,12 +157,23 @@ impl Notify {
     fn new() -> io::Result<Self> { Self::with_fec_profile(false) }
     fn with_fec_profile(configured_fec: bool) -> io::Result<Self> {
         // SAFETY: successful eventfd returns an exclusively owned descriptor.
+        #[cfg(target_os = "linux")]
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        #[cfg(target_os = "linux")]
+        if fd < 0 { return Err(io::Error::last_os_error()); }
+        #[cfg(target_os = "linux")]
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        #[cfg(target_os = "macos")]
+        let (fd, write_fd) = {
+            let (read,write) = std::os::unix::net::UnixDatagram::pair()?;
+            read.set_nonblocking(true)?;
+            write.set_nonblocking(true)?;
+            (OwnedFd::from(read), OwnedFd::from(write))
+        };
         Ok(Self {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            fd,
+            #[cfg(target_os = "macos")]
+            write_fd,
             pending: AtomicBool::new(false),
             app_waiters: AtomicUsize::new(0),
             storage_read_ready: AtomicBool::new(false),
@@ -169,11 +187,13 @@ impl Notify {
     }
     fn wake(&self) {
         if !self.pending.swap(true, Ordering::AcqRel) {
+            #[cfg(target_os = "linux")]
             let one = 1u64;
             // SAFETY: eventfd consumes an eight-byte value from valid storage.
-            unsafe {
-                libc::write(self.fd.as_raw_fd(), (&one as *const u64).cast(), 8);
-            }
+            #[cfg(target_os = "linux")]
+            unsafe { libc::write(self.fd.as_raw_fd(), (&one as *const u64).cast(), 8); }
+            #[cfg(target_os = "macos")]
+            unsafe { libc::write(self.write_fd.as_raw_fd(), [1u8].as_ptr().cast(), 1); }
         }
     }
     // Completion is published before the callback. Read-ready is
@@ -220,8 +240,18 @@ impl Notify {
 
 // Opt-in experiment only. File creation and all payload I/O happen on
 // the worker; existing tunnels do not acquire a worker without this env.
+fn create_file_backend(path: &std::path::Path, capacity: u64, direct: bool) -> io::Result<smoltcp::storage::experimental_payload::FileBackend> {
+    use smoltcp::storage::experimental_payload::FileBackend;
+    if direct {
+        #[cfg(target_os = "linux")]
+        return FileBackend::create_direct(path, capacity);
+        #[cfg(not(target_os = "linux"))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "direct file cache I/O requires Linux"));
+    }
+    FileBackend::create(path, capacity)
+}
 fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>,configured:Option<&SendCache>)->io::Result<()>{
-    use smoltcp::storage::experimental_payload::{FileBackend,Store,
+    use smoltcp::storage::experimental_payload::{Store,
         tx::{Config as TxConfig,TxQueue},worker::{Worker,Pending}};
     let dir = match configured {
         Some(cache) => cache.directory.clone(),
@@ -253,7 +283,7 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>,configured:Option<&Se
     let direct=configured.is_some() || std::env::var("QTCP_LAB_TIERED_TX_DIRECT").as_deref()==Ok("1");
     if direct && (block%4096!=0 || capacity%4096!=0){return Err(io::Error::other("direct storage requires 4 KiB alignment"))}
     let factory=move || {
-        let backend=if direct {FileBackend::create_direct(&path,capacity as u64)}else{FileBackend::create(&path,capacity as u64)};
+        let backend=create_file_backend(&path, capacity as u64, direct);
         backend.map(Store::new)
     };
     let max=Pending{ops:pending_ops,bytes:pending_bytes};
@@ -286,7 +316,7 @@ fn install_tiered_tx(s:&mut Socket<'_>,notify:&Arc<Notify>,configured:Option<&Se
 // Separate RX backing store. It must be installed immediately after the
 // listen/connect reset, before the first ingress packet is processed.
 fn install_tiered_rx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
-    use smoltcp::storage::experimental_payload::{FileBackend,Store,
+    use smoltcp::storage::experimental_payload::{Store,
         rx::{Config as RxConfig,RxQueue},worker::{Worker,Pending}};
     let Some(dir)=std::env::var_os("QTCP_LAB_TIERED_RX_DIR") else{return Ok(())};
     let number=|name:&str,default:usize|->io::Result<usize>{
@@ -307,7 +337,7 @@ fn install_tiered_rx(s:&mut Socket<'_>,notify:&Arc<Notify>)->io::Result<()>{
     let default_kib=block.checked_mul(pending_ops).ok_or(io::ErrorKind::InvalidInput)?/1024;
     let pending_bytes=number("QTCP_LAB_TIERED_RX_IO_KIB",default_kib)?.checked_mul(1024).ok_or(io::ErrorKind::InvalidInput)?;
     let factory=move||{
-        let b=if direct{FileBackend::create_direct(&path,capacity as u64)}else{FileBackend::create(&path,capacity as u64)};
+        let b=create_file_backend(&path, capacity as u64, direct);
         b.map(Store::new)
     };
     let max=Pending{ops:pending_ops,bytes:pending_bytes};
@@ -938,22 +968,24 @@ fn build_reactor(
     }
     let (local_first,local_last)=fixed_source.map_or((FIRST,LAST),|p|(p,p));
     let ports = if dial {
-        LinuxTcpPorts::Dial {
+        HostTcpPorts::Dial {
             peer_port: port,
             local_first,
             local_last,
         }
     } else {
-        LinuxTcpPorts::Accept { local_port: port }
+        HostTcpPorts::Accept { local_port: port }
     };
     if !connection_admission::valid_connection_limit(dial,limit,tokio::sync::Semaphore::MAX_PERMITS) {
         return Err("max_connections must be positive and fit the dial semaphore".into());
     }
     tuning.validate()?;
     let mut dev = match peer {
-        Some(peer) => LinuxTcpDevice::<MTU>::new_ip(interface, local, peer, ports)?,
-        None => LinuxTcpDevice::<MTU>::listen_ip(interface, local, port)?,
+        Some(peer) => HostTcpDevice::<MTU>::new_ip(interface, local, peer, ports)?,
+        None => HostTcpDevice::<MTU>::listen_ip(interface, local, port)?,
     };
+    #[cfg(target_os = "linux")]
+    {
     if tuning.configured_fec() { dev.enable_ingress_sack_union(); }
     // All hosted entry points use the endpoint policy, including EasyTier.
     // An unscoped listener keeps its original all-interface receive socket;
@@ -1015,6 +1047,7 @@ fn build_reactor(
         } else {
             eprintln!("qtcp kernel pacing fallback: verified root fq not found");
         }
+    }
     }
     let mut seed = [0; 8];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
@@ -1082,7 +1115,7 @@ struct Reactor {
     stop: Arc<AtomicBool>,
     routed_transport: bool,
     iface: Interface,
-    dev: LinuxTcpDevice<MTU>,
+    dev: HostTcpDevice<MTU>,
     rx: mpsc::Receiver<(Tuning, Reply)>,
     accepted: async_mpsc::UnboundedSender<QStream>,
     next_port: u16,
@@ -1157,6 +1190,8 @@ impl Reactor {
             if self.stop.load(Ordering::Acquire) { return Ok(()); }
             trace.mark("notify_clear");
             self.notify.clear();
+            #[cfg(target_os = "macos")]
+            if let Some(e) = self.dev.take_error() { return Err(e.into()); }
             trace.mark("lock");
             let mut replies = Vec::new();
             let mut new_inbound = Vec::new();
@@ -1486,11 +1521,13 @@ impl Reactor {
                 watched[2].events = libc::POLLOUT;
             }
             if self.dev.rx_buffered() { continue; }
+            #[cfg(target_os = "linux")]
             let timeout = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: (micros * 1000) as _,
             };
             trace.mark("ppoll");
+            #[cfg(target_os = "linux")]
             let rc = unsafe {
                 libc::ppoll(
                     watched.as_mut_ptr(),
@@ -1499,6 +1536,8 @@ impl Reactor {
                     std::ptr::null(),
                 )
             };
+            #[cfg(target_os = "macos")]
+            let rc = unsafe { libc::poll(watched.as_mut_ptr(), watched.len() as _, micros.div_ceil(1000) as i32) };
             trace.mark("poll_return");
             if rc < 0 {
                 let e = io::Error::last_os_error();

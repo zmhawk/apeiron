@@ -238,6 +238,7 @@ impl TlsSpec {
 pub(super) fn route(peer: Option<IpAddr>, interface: Option<&str>, local: Option<IpAddr>) -> Result<(String, IpAddr), Error> {
     route_in_namespace(peer, interface, local, None)
 }
+#[cfg(target_os = "linux")]
 fn route_in_namespace(peer: Option<IpAddr>, interface: Option<&str>, local: Option<IpAddr>, namespace: Option<&str>) -> Result<(String, IpAddr), Error> {
     if peer.is_none() && local.is_none_or(|ip| ip.is_unspecified()) {
         return Ok((interface.unwrap_or("").to_owned(), local.unwrap_or(Ipv4Addr::UNSPECIFIED.into())));
@@ -274,6 +275,7 @@ fn route_in_namespace(peer: Option<IpAddr>, interface: Option<&str>, local: Opti
 
 /// Choose an optional transmit accelerator for an unscoped listener without
 /// changing its receive bind. RouteService independently checks every peer.
+#[cfg(target_os = "linux")]
 pub(super) fn native_listener_interface(local: IpAddr) -> Option<String> {
     let family = if local.is_ipv6() { "-6" } else { "-4" };
     let output = Command::new("ip").args([family, "route", "show", "default"]).output().ok()?;
@@ -294,6 +296,18 @@ pub(super) fn native_listener_interface(local: IpAddr) -> Option<String> {
         words[1].split('@').next()
     }).collect();
     if devs.len() == 1 { devs.first().map(|dev| (*dev).to_owned()) } else { None }
+}
+
+#[cfg(target_os = "macos")]
+fn route_in_namespace(peer: Option<IpAddr>, interface: Option<&str>, local: Option<IpAddr>, namespace: Option<&str>) -> Result<(String, IpAddr), Error> {
+    if namespace.is_some() { return Err("transport_namespace is Linux-only".into()); }
+    if peer.is_none() && local.is_none_or(|ip|ip.is_unspecified()) {
+        return Ok((interface.unwrap_or("").to_owned(),local.unwrap_or(Ipv4Addr::UNSPECIFIED.into())));
+    }
+    if let (Some(dev),Some(ip))=(interface,local) {
+        return Ok((dev.to_owned(),ip));
+    }
+    Ok(super::macos_device::resolve_route(peer,interface,local)?)
 }
 
 fn unique_local_address(out: &str, interface: Option<&str>, local: Option<IpAddr>) -> Result<(String, IpAddr), Error> {

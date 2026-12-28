@@ -11,13 +11,13 @@
 
 ## 快速开始
 
-从 [GitHub Releases](https://github.com/zmhawk/qtcp/releases) 下载 Linux amd64 / arm64 的 `qtcp_tunnel`，或自行构建：
+从 [GitHub Releases](https://github.com/zmhawk/qtcp/releases) 下载 Linux 或 macOS（amd64 / arm64）的 `qtcp_tunnel`，或自行构建：
 
 ```sh
 cargo build --release --example qtcp_tunnel --features phy-linux-tcp,repair-fec
 ```
 
-Linux musl 版使用 jemalloc，需要 GNU make 和目标平台的 C 工具链。
+Linux musl 版使用 jemalloc，需要 GNU make 和目标平台的 C 工具链。macOS 版使用系统 BPF/PF，需要管理员权限。
 
 只需两份完整注释模板：[server.toml](tunnel/configs/server.toml) 和 [client.toml](tunnel/configs/client.toml)。在各机器启动对应配置：
 
@@ -45,7 +45,7 @@ sudo ./qtcp_tunnel -c client.toml
 
 这些表彼此独立，不把 services、forwards 或 clients 嵌套在 listen / peers 内。连接的 `protocol` 和 `port` 必填，主动连接还需 `peer`。不需要 mode 或 reverse 方向开关。两端网络端口必须一致。
 
-主动连接的本机 IP 和网卡默认由系统路由识别；多网卡环境可显式设置 `interface` 和 `local_ip`。监听端未指定 `peer` 且省略 `local_ip` 时默认同时监听 `0.0.0.0` 和 `::`，双栈共享服务、认证及连接限额。显式设置 `0.0.0.0` 或 `::` 仅监听对应地址族，也可指定实际地址或网卡收窄范围；通配监听自动更新本机地址。主动端可配置不同地址族的 peers。可选填 `listen.peer` 限定固定来源。客户端 IP 改变后，重新连接仍使用同一公钥身份。程序需要 Linux、iproute2、iptables/ip6tables、CAP_NET_RAW 与 CAP_NET_ADMIN（通常 sudo）；自动管理仅匹配本端 qtcp 流的内核 TCP 隔离规则，不修改全局防火墙策略、路由、qdisc 或 sysctl。正常退出清理自身规则。若强制 SIGKILL，可按 `qtcp-tunnel-<pid>` 注释清理遗留规则。
+主动连接的本机 IP 和网卡默认由系统路由识别；多网卡环境可显式设置 `interface` 和 `local_ip`。监听端未指定 `peer` 且省略 `local_ip` 时默认同时监听 `0.0.0.0` 和 `::`，双栈共享服务、认证及连接限额。显式设置 `0.0.0.0` 或 `::` 仅监听对应地址族，也可指定实际地址或网卡收窄范围；Linux 通配监听自动更新本机地址。主动端可配置不同地址族的 peers。可选填 `listen.peer` 限定固定来源。客户端 IP 改变后，重新连接仍使用同一公钥身份。Linux 使用 iproute2、iptables/ip6tables、CAP_NET_RAW 与 CAP_NET_ADMIN（通常 sudo）；macOS 使用 BPF/PF，自动选择系统路由和以太网/Wi-Fi 下一跳，通配监听选择各地址族的默认网卡，也可显式指定网卡；BPF 发出的以太网帧不经过普通 IP 输出防火墙。macOS 暂不支持非以太网类型的接口（如 utun）、Linux 专有的 transport_namespace 和 Native GSO。程序只管理本端 qtcp 流对应的内核 TCP 隔离规则；正常退出自动清理。
 
 ## 正向映射
 

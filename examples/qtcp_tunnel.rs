@@ -5,12 +5,12 @@
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() {
-    eprintln!("qtcp_tunnel requires Linux and CAP_NET_RAW; see examples/TUNNELS.md");
+    eprintln!("qtcp_tunnel requires Linux or macOS; see examples/TUNNELS.md");
     std::process::exit(1);
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/config.rs"]
 mod config;
 #[cfg(target_os = "linux")]
@@ -19,35 +19,48 @@ mod firewall;
 #[cfg(target_os = "linux")]
 #[path = "tunnel/network_namespace.rs"]
 mod network_namespace;
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+#[path = "tunnel/macos_firewall.rs"]
+mod firewall;
+#[cfg(target_os = "macos")]
+#[path = "tunnel/macos_device.rs"]
+mod macos_device;
+#[cfg(target_os = "macos")]
+mod network_namespace {
+    pub fn validate_name(_: &str) -> std::io::Result<()> {
+        Err(std::io::Error::other("transport_namespace is Linux-only"))
+    }
+    pub fn enter(_: &str, _: &str) -> std::io::Result<()> { validate_name("") }
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/http2.rs"]
 mod http2;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/qtcp_stream.rs"]
 mod qtcp_stream;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/permissions.rs"]
 mod permissions;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/reverse.rs"]
 mod reverse;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/services.rs"]
 mod services;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/socks5.rs"]
 mod socks5;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/tuning.rs"]
 mod tuning;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/tls_config.rs"]
 mod tls_config;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> { linux::run() }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod linux {
     use super::{
         config::{Mode, Protocol, Settings},
@@ -462,6 +475,43 @@ mod linux {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn unblock_shutdown_signals() -> std::io::Result<()> {
+        let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        let rc = unsafe {
+            if libc::sigemptyset(set.as_mut_ptr()) != 0 ||
+                libc::sigaddset(set.as_mut_ptr(), libc::SIGTERM) != 0 ||
+                libc::sigaddset(set.as_mut_ptr(), libc::SIGINT) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, set.as_ptr(), std::ptr::null_mut())
+        };
+        if rc != 0 { return Err(std::io::Error::from_raw_os_error(rc)); }
+        Ok(())
+    }
+
+    #[cfg(all(test,target_os = "macos"))]
+    #[test]
+    fn inherited_signal_mask_cannot_block_shutdown() {
+        unsafe {
+            let mut set=std::mem::zeroed::<libc::sigset_t>();
+            let mut old=std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set,libc::SIGTERM);
+            libc::sigaddset(&mut set,libc::SIGINT);
+            libc::sigaddset(&mut set,libc::SIGUSR1);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK,&set,&mut old),0);
+            let result=unblock_shutdown_signals();
+            let mut current=std::mem::zeroed::<libc::sigset_t>();
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK,std::ptr::null(),&mut current),0);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK,&old,std::ptr::null_mut()),0);
+            result.unwrap();
+            assert_eq!(libc::sigismember(&current,libc::SIGTERM),0);
+            assert_eq!(libc::sigismember(&current,libc::SIGINT),0);
+            assert_eq!(libc::sigismember(&current,libc::SIGUSR1),1);
+        }
+    }
+
     #[tokio::main(flavor = "current_thread")]
     pub async fn run() -> Result<(), Error> {
         let args: Vec<_> = std::env::args().skip(1).collect();
@@ -485,6 +535,12 @@ mod linux {
         // their scoped firewall guards definitely run before process exit.
         let mut term = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
+        // macOS service/authorization launchers can inherit a signal mask.
+        // Tokio installs handlers but cannot receive blocked signals. Unblock
+        // only the two signals owned by this tunnel, after installation.
+        #[cfg(target_os = "macos")]
+        unblock_shutdown_signals()?;
+
         let mut tasks = tokio::task::JoinSet::new();
         for (name, config) in groups {
             tasks.spawn(async move {
