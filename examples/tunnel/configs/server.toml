@@ -1,71 +1,18 @@
-# qtcp 服务端示例（同一个程序同样可以作为客户端）
-# sudo ./qtcp_tunnel -c server.toml
-# 此处以 AWS 为例；复制到 GCP 时生成该服务器私钥，并确认客户端公钥指纹和服务授权一致。
+# 透明 TCP 服务端：sudo ./qtcp_tunnel -c server.toml
+# 先生成本机身份，交换两端公钥指纹。
+# 两端配置同一个 FEC 密钥：openssl rand -hex 32
 
-# 全局 qtcp 调优默认值；省略某项直接使用库统一默认值。
 [defaults]
-# 默认启用重传 FEC；必须配置与对端相同的 32 字节密钥。
-# 生成：openssl rand -hex 32；将结果安全地配置到两端，不要提交密钥。
-# fec_key = "<64 位十六进制字符串>" # 必填，或在下面按入口/peer 分别配置
-# fec_enabled = true          # 明确关闭才只进行普通重传；两端同时配置
-# fec_success_probability = 0.9999 # 计算重传冗余的目标概率，并非实测保证
-# rate_mbps = "auto"          # "auto" = Smart Brutal；数字 = 有效实收目标 Mbps
-# cold_start_mbps = 40        # 无历史带宽时起点，不是上限
-# window_gain = 2.0           # 拥塞窗口 BDP 倍率
-# receive_mib = 256           # 每条 qtcp 连接的 TCP 接收缓存 MiB
-# send_mib = 256              # 每条 qtcp 连接的 TCP 发送缓存 MiB
-# h2_receive_mib = 256        # H2 流和连接窗口，省略时跟随 TCP 接收缓存
-# controlled_span_mib = 384   # 逻辑发送跨度；省略时由库计算
-# timeout_secs = 60           # TCP 超时（秒），0 关闭
+# fec_key = "此处填入生成的 64 位十六进制密钥"
+# rate_mbps = "auto" # 自动探速；正整数为固定有效实收目标 Mbps
 
-# 本机接受 qtcp 网络连接的入口；不负责定义业务服务。
 [listen]
-protocol = "h2" # tcp 或 h2
-port = 41000    # 必填；对端 peers.port 必须与此一致
-# peer = "192.0.2.2"          # 可选，仅允许一个固定来源 IP；默认任意来源
-# max_connections = 8        # 底层 qtcp 连接数，不是 H2 CONNECT 流数
-# interface = "eth0"         # 可选，指定监听网卡；省略监听所有网卡
-# local_ip = "0.0.0.0"       # 默认 IPv4 + IPv6；显式 "0.0.0.0" 或 "::" 限定地址族
-# manage_firewall = true     # 自动隔离与回收 qtcp 专用端口的内核 TCP 规则
+protocol = "h2"
+port = 41000
+transparent = true
+# local_ip = "::" # 省略时同时监听 IPv4 和 IPv6
 
-# 入口级调优覆盖，只写需要改变的值。
-# [listen.tuning]
-# rate_mbps = 250
-# fec_key = "<本入口的 64 位十六进制密钥>"
-
-# TCP 和 H2 均默认 TLS 1.3。反向注册和任意 TCP 目标要求 mTLS。
-[listen.tls]
-# key = "qtcp.key"          # 默认自动生成并复用配置目录的 qtcp.key，可选覆盖
-# enabled = true             # 仅可信固定映射才允许关闭 TLS；mTLS 时不能关闭
-
-# 客户端身份由公钥指纹固定信任；替换下方示例为客户端实际指纹。
-[clients.mac]
-fingerprint = "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
-services = ["web", "ssh"] # 仅允许访问这些本机发布服务；省略/空数组 = 无权限
-
-[clients.nas]
-fingerprint = "SHA256:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
-services = ["web"]        # 仅允许访问这些本机发布服务；省略/空数组 = 无权限
-
-# 本机发布的后端服务。来访客户端只可访问其获授权的服务。
-[services.web]
-target = "127.0.0.1:8080"
-
-[services.ssh]
-target = "127.0.0.1:22"
-
-# 访问客户端发布的服务。client 显式绑定公钥身份；
-# service 是该客户端发布的名称，forward 自身名称仅是本地别名。
-[forwards.backup]
-client = "nas"
-service = "backup"
-listen = "127.0.0.1:10022" # 访问 NAS 的备份服务（示例为 SSH/SFTP）
-
-[forwards.web]
-client = "nas"
-service = "web"
-listen = "127.0.0.1:18080" # 访问 NAS 发布的 web；与本机 services.web 独立
-
-# 可选任意 TCP 目标（H2 + mTLS）；启用时还需明确加入客户端 services 列表。
-# [services.proxy]
-# dynamic = true
+# 允许此客户端访问本机回环地址的 SSH 和 HTTPS 端口。
+[clients.workstation]
+fingerprint = "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE" # 替换为客户端实际公钥指纹
+ports = [22, 443]

@@ -674,30 +674,28 @@ mod tests {
     }
 
     #[test]
-    fn shipped_examples_use_the_same_flat_schema() {
+    fn shipped_examples_use_transparent_port_acl() {
         let server = root(include_str!("configs/server.toml"));
         let client = root(include_str!("configs/client.toml"));
-        // The shipped client uses the NAS identity from the server template.
-        // It may connect to another server configured with that same template.
-        let nas = &server.clients.as_ref().unwrap()["nas"];
-        for peer in client.peers.values() {
-            assert!(nas.fingerprint.is_some());
-            assert!(peer.tls.as_ref().unwrap().server_fingerprint.is_some());
-            assert!(peer.tls.as_ref().unwrap().key.is_none());
-        }
-        for forward in client.forwards.values() {
-            assert!(nas.services.contains(&forward.service));
-            assert!(server.services.contains_key(&forward.service));
-        }
-        for forward in server.forwards.values() {
-            assert_eq!(forward.client.as_deref(), Some("nas"));
-            for peer in client.peers.keys() {
-                assert!(client.services[&forward.service].peers.contains(peer));
-            }
-        }
-        for (example, expected_endpoints) in [(server, 1), (client, 2)] {
+        let listen = server.listen.as_ref().unwrap();
+        let peer = &client.peers["server"];
+        let workstation = &server.clients.as_ref().unwrap()["workstation"];
+        assert_eq!(listen.protocol, Protocol::H2);
+        assert!(listen.transparent);
+        assert_eq!(listen.port, peer.port);
+        assert_eq!(peer.protocol, Protocol::H2);
+        assert_eq!(peer.virtual_ip, Some("10.250.0.2".parse().unwrap()));
+        assert!(workstation.fingerprint.is_some());
+        assert_eq!(workstation.ports, BTreeSet::from([22, 443]));
+        assert!(workstation.services.is_empty());
+        assert!(peer.tls.as_ref().unwrap().server_fingerprint.is_some());
+        assert!(peer.tls.as_ref().unwrap().key.is_none());
+        for example in [server, client] {
+            assert!(example.services.is_empty());
+            assert!(example.forwards.is_empty());
+            assert_eq!(example.defaults.resolve(Tuning::default()).unwrap(), Tuning::default());
             let (_, endpoints) = example.partition().unwrap();
-            assert_eq!(endpoints.len(), expected_endpoints);
+            assert_eq!(endpoints.len(), 1);
             for (_, endpoint) in endpoints {
                 assert!(endpoint.validate().is_ok());
                 assert!(endpoint.send_cache.is_none(), "shipped endpoints must default to RAM");

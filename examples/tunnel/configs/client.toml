@@ -1,98 +1,18 @@
-# qtcp 客户端示例（以服务端配置中的 nas 身份为例）
-# sudo ./qtcp_tunnel -c client.toml
+# 透明 TCP 客户端：sudo ./qtcp_tunnel -c client.toml
+# 先生成本机身份，交换两端公钥指纹。
+# 两端配置同一个 FEC 密钥。
 
-# 全局 qtcp 调优默认值；省略某项直接使用库统一默认值。
 [defaults]
-# 默认启用重传 FEC；必须配置与对端相同的 32 字节密钥。
-# 生成：openssl rand -hex 32；将结果安全地配置到两端，不要提交密钥。
-# fec_key = "<64 位十六进制字符串>" # 必填，或在下面按入口/peer 分别配置
-# fec_enabled = true          # 明确关闭才只进行普通重传；两端同时配置
-# fec_success_probability = 0.9999 # 计算重传冗余的目标概率，并非实测保证
-# rate_mbps = "auto"          # "auto" = Smart Brutal；数字 = 有效实收目标 Mbps
-# cold_start_mbps = 40        # 无历史带宽时起点，不是上限
-# window_gain = 2.0           # 拥塞窗口 BDP 倍率
-# receive_mib = 256           # 每条 qtcp 连接的 TCP 接收缓存 MiB
-# send_mib = 256              # 每条 qtcp 连接的 TCP 发送缓存 MiB
-# h2_receive_mib = 256        # H2 流和连接窗口，省略时跟随 TCP 接收缓存
-# controlled_span_mib = 384   # 逻辑发送跨度；省略时由库计算
-# timeout_secs = 60           # TCP 超时（秒），0 关闭
+# fec_key = "此处填入服务端相同的 64 位十六进制密钥"
+# rate_mbps = "auto" # 自动探速；正整数为固定有效实收目标 Mbps
 
-# 需要主动连接的远端。aws、gcp 都是本机配置中的别名，可以自定义。
-[peers.aws]
-protocol = "h2"    # tcp 或 h2，与远端一致
-peer = "192.0.2.1" # 必填远端 IPv4 或 IPv6
-port = 41000       # 必填远端 qtcp 端口
-# max_connections = 8        # 底层 qtcp 连接数，不是 H2 CONNECT 流数
-# interface = "eth0"         # 默认根据路由识别
-# local_ip = "192.0.2.2"     # 默认根据路由识别，客户端公网 IP 变化无需固定配置
-# manage_firewall = true     # 自动管理 qtcp 专用端口隔离规则
-
-[peers.aws.tls]
-server_fingerprint = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM" # 替换为 AWS 实际公钥指纹
-# key = "qtcp.key" # 默认自动生成并复用配置目录的 qtcp.key，可选覆盖
-# enabled = true              # TCP 和 H2 均默认 TLS 1.3
-
-# 远端级调优，例如指定固定的有效实收目标。
-# [peers.aws.tuning]
-# rate_mbps = 250
-# fec_key = "<与 aws 入口一致的 64 位十六进制密钥>"
-
-# 第二个远端。亦可复用同一客户端私钥，但远端须信任并授权对应公钥指纹。
-[peers.gcp]
+[peers.server]
 protocol = "h2"
-peer = "198.51.100.1" # 示例 IPv4，实际使用时替换
+peer = "192.0.2.1" # 替换为服务端实际 IPv4 或 IPv6 地址
 port = 41000
+virtual_ip = "10.250.0.2"
 
-# 若 GCP 入口使用不同 FEC 密钥，单独配置：
-# [peers.gcp.tuning]
-# fec_key = "<与 gcp 入口一致的 64 位十六进制密钥>"
+[peers.server.tls]
+server_fingerprint = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM" # 替换为服务端实际公钥指纹
 
-[peers.gcp.tls]
-server_fingerprint = "SHA256:BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ" # 替换为 GCP 实际公钥指纹
-# key = "qtcp.key" # 默认复用同一身份
-
-# 在本机发布一个服务，并显式指定要主动发布到的 peers。
-[services.web]
-target = "127.0.0.1:8080"
-peers = ["aws", "gcp"]    # 同时向两个远端发布本机 web 服务
-# reverse_pool = 1            # 每个远端预备连接（TCP）或预备流（H2）的数量
-
-# 发布备份服务；此处以 SSH/SFTP 备份为例，按实际后端地址修改。
-[services.backup]
-target = "127.0.0.1:22"
-peers = ["aws", "gcp"]
-
-# 本机访问入口；peer 是远端别名，service 是远端公布的服务名。
-[forwards.web]
-peer = "aws"
-service = "web"
-listen = "127.0.0.1:18080"
-
-# 另一台远端的同名服务，使用不同本地访问入口。
-[forwards.gcp_web]
-peer = "gcp"
-service = "web"
-listen = "127.0.0.1:28080"
-
-# 服务端仅授权 mac 身份访问 SSH；nas 无此权限。
-# 若改用获授权的身份，才启用以下访问入口。
-# [forwards.ssh]
-# peer = "aws"
-# service = "ssh"
-# listen = "127.0.0.1:20022"
-
-# 逐访问入口覆盖调优，不同有效配置使用独立 H2 会话。
-# [forwards.web.tuning]
-# rate_mbps = "auto"
-# receive_mib = 16
-# send_mib = 16
-
-# 可选任意 TCP 目标服务（远端须发布同名 dynamic 服务并授权）。
-# [forwards.proxy]
-# peer = "aws"
-# service = "proxy"
-# dynamic = true
-# listen = "127.0.0.1:1080"
-# [forwards.proxy.socks5]       # 可选本地认证；省略则无需密码，仅限可信网络
-# username = "local-user"
-# password = "replace-me"
+# 启动后直接使用 ssh user@10.250.0.2 或访问 10.250.0.2:443。
