@@ -11,6 +11,7 @@ protocol = "h2"
 peer = "192.0.2.1" # 替换为服务端实际 IPv4 或 IPv6 地址
 port = 41000
 virtual_ip = "10.250.0.2"
+# udp_ports = [53] # 可选，与服务端 UDP ACL 一致
 
 [peers.server.tls]
 server_fingerprint = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM" # 替换为服务端实际公钥指纹

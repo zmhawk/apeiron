@@ -42,6 +42,9 @@ impl NatLookup {
         req.0[64..66].copy_from_slice(&peer.port().to_be_bytes());
         req.0[68..70].copy_from_slice(&local.port().to_be_bytes());
         req.0[81] = protocol;
+        // XNU pf.c assigns UDP states PF_EXTFILTER_APD (1) by
+        // default; the variant is part of DIOCNATLOOK's lookup key.
+        if protocol == libc::IPPROTO_UDP as u8 { req.0[82] = 1; }
         req.0[83] = PF_OUT;
         Ok(req)
     }
@@ -262,6 +265,9 @@ mod tests {
             assert_eq!(&req.0[64..66], &54321u16.to_be_bytes());
             assert_eq!(&req.0[68..70], &8080u16.to_be_bytes());
             assert_eq!(req.0[83], PF_OUT);
+            assert_eq!(req.0[82], 0);
+            let udp=NatLookup::new(peer,local,libc::IPPROTO_UDP as u8).unwrap();
+            assert_eq!(&udp.0[81..84], &[libc::IPPROTO_UDP as u8,1,PF_OUT]);
             match target.ip() {
                 IpAddr::V4(v) => req.0[48..52].copy_from_slice(&v.octets()),
                 IpAddr::V6(v) => req.0[48..64].copy_from_slice(&v.octets()),

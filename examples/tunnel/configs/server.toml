@@ -16,3 +16,4 @@ transparent = true
 [clients.workstation]
 fingerprint = "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE" # 替换为客户端实际公钥指纹
 ports = [22, 443]
+# udp_ports = [53] # 可选，独立授权本机 UDP 端口
