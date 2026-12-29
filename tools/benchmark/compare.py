@@ -200,10 +200,10 @@ def chart(rows,settings,reference):
     labels={"clean":("无损伤",""),"loss":("10% 丢包",""),
             "harsh":("10% 丢包","5 ms 抖动 · 1% 乱序")}
     fixed=reference=="tcp-brutal"
-    title=("固定速率：qtcp vs TCP Brutal" if fixed else
-           "EasyTier 自动探速：qtcp vs Linux BBR" if reference=="et-bbr" else
-           "自动探速：qtcp Smart Brutal vs Linux BBR")
-    legends=("qtcp","TCP Brutal") if fixed else ("qtcp Smart Brutal","Linux BBR")
+    title=("固定速率：Apeiron vs TCP Brutal" if fixed else
+           "EasyTier 自动探速：Apeiron vs Linux BBR" if reference=="et-bbr" else
+           "自动探速：Apeiron Smart Brutal vs Linux BBR")
+    legends=("Apeiron","TCP Brutal") if fixed else ("Apeiron Smart Brutal","Linux BBR")
     peak=max(max(r["qtcp_mbps"],r["reference_mbps"]) for r in rows)
     nominal=settings["rate_mbps"] if fixed else settings["bottleneck_mbps"]
     unit=250 if fixed else 125

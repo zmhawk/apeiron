@@ -12,9 +12,9 @@ from tunnel import verify_duration_result, verify_matched_buffers
 
 PROFILES = (
     ("linux-bbr", "bare", "Linux BBR"),
-    ("direct-qtcp", "bare", "裸 qtcp"),
-    ("tunnel", "tcp", "qtcp TCP+TLS"),
-    ("tunnel", "h2", "qtcp H2+mTLS"),
+    ("direct-qtcp", "bare", "裸 Apeiron"),
+    ("tunnel", "tcp", "Apeiron TCP+TLS"),
+    ("tunnel", "h2", "Apeiron H2+mTLS"),
 )
 COMMON = ("topology", "rtt_ms", "link_mtu", "bottleneck_mbps", "measurement",
           "warmup_seconds", "measure_seconds", "matched_buffers", "cases", "seeds", "diagnostics")
@@ -110,7 +110,7 @@ def compare_layers(results):
 
 
 def chart(rows, settings):
-    title = "自动探速：裸协议与 qtcp 隧道"
+    title = "自动探速：裸协议与 Apeiron 隧道"
     palette = ("#777b84", "#1760b0", "#b97813", "#8762ad")
     labels = {"clean":("无损伤",""), "loss":("10% 丢包",""), "harsh":("10% 丢包","5 ms 抖动 · 1% 乱序")}
     unit = 125

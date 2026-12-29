@@ -1,4 +1,4 @@
-# qtcp Tunnel 示例
+# Apeiron Tunnel 示例
 
 一个程序，两种隧道协议，均使用 qtcp 数据面：
 
@@ -11,7 +11,7 @@
 
 ## 快速开始
 
-从 [GitHub Releases](https://github.com/zmhawk/qtcp/releases) 下载 Linux 或 macOS（amd64 / arm64）的 `qtcp_tunnel`，或自行构建：
+从 [GitHub Releases](https://github.com/zmhawk/apeiron/releases) 下载 Linux 或 macOS（amd64 / arm64）的 `qtcp_tunnel`，或自行构建：
 
 ```sh
 cargo build --release --example qtcp_tunnel --features phy-linux-tcp,repair-fec
@@ -152,7 +152,7 @@ FEC 只保护已经正常发出的重传，不延迟或取消普通重传。成�
 
 ### 发送缓存
 
-默认双端均使用内存，不创建 SSD 缓存文件。异步 SSD 缓存作为[独立实验](https://github.com/zmhawk/qtcp/tree/experiments/ssd-cache)保留；已有明确配置的 `send_cache` 仍可使用，但不作为默认部署方案。
+默认双端均使用内存，不创建 SSD 缓存文件。异步 SSD 缓存作为[独立实验](https://github.com/zmhawk/apeiron/tree/experiments/ssd-cache)保留；已有明确配置的 `send_cache` 仍可使用，但不作为默认部署方案。
 
 ## 配置参考
 

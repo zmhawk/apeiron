@@ -1,8 +1,8 @@
 # Apeiron
 
-**一个用 Rust 编写的高性能用户态 TCP 协议栈，面向双端受控的隧道、组网与端口转发，尤其适合高 RTT、丢包和带宽波动明显的链路，追求高吞吐、低延迟。**
+**一个用 Rust 编写的高性能用户态隧道与组网工具，面向双端受控的连接，尤其适合高 RTT、丢包和带宽波动明显的链路，追求高吞吐、低延迟。**
 
-基于 [smoltcp](https://github.com/smoltcp-rs/smoltcp)，目标是提高有效吞吐，减少有序交付的长停顿。
+当前 TCP 数据面基于 [smoltcp](https://github.com/smoltcp-rs/smoltcp)，目标是提高有效吞吐，减少有序交付的长停顿。
 
 ## 核心设计
 
@@ -23,19 +23,19 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 ## 兼容性
 
-仅支持 **qtcp ↔ qtcp** 双端受控连接，不兼容标准 TCP 对端。纯 Rust 标准 TCP 兼容性研究见[实验分支](https://github.com/zmhawk/qtcp/tree/experiments/rust-tcp-compat)。
+当前 TCP 数据面仅支持 **Apeiron ↔ Apeiron** 双端受控连接，不兼容标准 TCP 对端。纯 Rust 标准 TCP 兼容性研究见[实验分支](https://github.com/zmhawk/apeiron/tree/experiments/rust-tcp-compat)。
 
 ## 性能测试
 
-qtcp 使用生产默认调优，对照采用相同缓冲区容量。每个工况两轮，取实收吞吐均值，数据逐字节校验。[测试方法](tools/benchmark/README.md)。
+Apeiron 使用生产默认调优，对照采用相同缓冲区容量。每个工况两轮，取实收吞吐均值，数据逐字节校验。[测试方法](tools/benchmark/README.md)。
 
-### 裸协议固定速率：qtcp 与 TCP Brutal
+### 裸协议固定速率：Apeiron 与 TCP Brutal
 
 双方有效实收目标均为 1,000 Mbps。2 Gbps 正向瓶颈，300 ms RTT，MTU 1500；2 vCPU i3-8100，同样的发送 128 MiB / 接收 256 MiB 名义缓冲区。10 秒预热 + 30 秒测量。
 
 ![固定速率实收吞吐对照](docs/benchmarks/fec-send-cohort/fixed-rate-goodput.svg)
 
-| 链路条件                       | qtcp (Mbps) | TCP Brutal (Mbps) |
+| 链路条件                       | Apeiron (Mbps) | TCP Brutal (Mbps) |
 | ------------------------------ | ----------: | ----------------: |
 | 无损伤                         |       994.9 |             985.4 |
 | 10% 丢包                       |       969.1 |             801.6 |
@@ -43,13 +43,13 @@ qtcp 使用生产默认调优，对照采用相同缓冲区容量。每个工况
 
 [测试配置与逐轮数据](docs/benchmarks/fec-send-cohort/README.md)。
 
-### 裸协议与 TCP/H2 隧道自动探速：qtcp 与 Linux BBR
+### 裸协议与 TCP/H2 隧道自动探速：Apeiron 与 Linux BBR
 
-1 Gbps 正向瓶颈，300 ms RTT，MTU 1500；2 vCPU i3-8100，发送 128 MiB / 接收 256 MiB 名义缓冲区一致。qtcp 使用默认自动探速，TCP/H2 隧道启用 TLS 1.3 双向认证；60 秒预热 + 60 秒测量。
+1 Gbps 正向瓶颈，300 ms RTT，MTU 1500；2 vCPU i3-8100，发送 128 MiB / 接收 256 MiB 名义缓冲区一致。Apeiron 使用默认自动探速，TCP/H2 隧道启用 TLS 1.3 双向认证；60 秒预热 + 60 秒测量。
 
 ![分层自动探速实收吞吐对照](docs/benchmarks/layered-auto/auto-rate-goodput.svg)
 
-| 链路条件                       | 裸 Linux BBR (Mbps) | 裸 qtcp (Mbps) | TCP+TLS (Mbps) | H2+mTLS (Mbps) |
+| 链路条件                       | 裸 Linux BBR (Mbps) | 裸 Apeiron (Mbps) | TCP+TLS (Mbps) | H2+mTLS (Mbps) |
 | ------------------------------ | ------------------: | -------------: | -------------: | -------------: |
 | 无损伤                         |               884.3 |          961.8 |          960.1 |          960.3 |
 | 10% 丢包                       |               653.0 |          799.2 |          704.4 |          684.0 |
@@ -57,13 +57,13 @@ qtcp 使用生产默认调优，对照采用相同缓冲区容量。每个工况
 
 [测试配置与逐轮数据](docs/benchmarks/layered-auto/README.md)。
 
-### EasyTier 自动探速：qtcp 与 Linux BBR
+### EasyTier 自动探速：Apeiron 与 Linux BBR
 
 同一 EasyTier 构建与安全模式，仅切换外层传输，内层 TCP 使用 BBR。1 Gbps 正向瓶颈，300 ms RTT，MTU 1500（虚拟网卡 MTU 1352）；2 vCPU i3-8100，发送 128 MiB / 接收 256 MiB 名义缓冲区一致。60 秒预热 + 60 秒测量。
 
 ![EasyTier 自动探速实收吞吐对照](docs/benchmarks/easytier-inner-bbr/auto-rate-goodput.svg)
 
-| 链路条件                       | qtcp (Mbps) | Linux BBR (Mbps) |
+| 链路条件                       | Apeiron (Mbps) | Linux BBR (Mbps) |
 | ------------------------------ | ----------: | ---------------: |
 | 无损伤                         |       768.5 |            689.5 |
 | 10% 丢包                       |       298.7 |              3.2 |
@@ -74,7 +74,7 @@ qtcp 使用生产默认调优，对照采用相同缓冲区容量。每个工况
 ## 使用
 
 - [Rust 库接入与配置](CONFIGURATION.md)
-- [qtcp Tunnel 示例](examples/TUNNELS.md)：透明 TCP 与 HTTP/2 CONNECT 固定目标转发，默认使用 TLS 1.3 混合后量子密钥交换、双向公钥认证及服务访问控制。
+- [Apeiron Tunnel 示例](examples/TUNNELS.md)：透明 TCP 与 HTTP/2 CONNECT 固定目标转发，默认使用 TLS 1.3 混合后量子密钥交换、双向公钥认证及服务访问控制。
 - [EasyTier 组网示例](examples/easytier/README.md)。
 - [实验工具与复测](tools/rust-tcp-sender/README.md)
 
