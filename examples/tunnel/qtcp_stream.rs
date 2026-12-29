@@ -1534,6 +1534,7 @@ impl Reactor {
                 if let Ok(shared) = self.shared.lock() {
                     for &h in shared.active.keys() {
                         let s = shared.sockets.get::<Socket>(h);
+                        eprintln!("TX-MEMORY allocated={} queued={} unsent={}",s.hosted_tx_allocated_bytes(),s.send_queue(),s.unsent_bytes());
                         eprintln!("PACE-STATS state={:?} gates={:?} wire={:?} clock={:?} idle_by_gate={:?} rto_idle_us={} rtos={} brutal={:?}",
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());

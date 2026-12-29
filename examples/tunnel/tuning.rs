@@ -333,6 +333,9 @@ impl Tuning {
         if std::env::var("QTCP_TX_STATS").as_deref() == Ok("1") {
             s.set_lab_pacing_clock(self.brutal.phase_pacing, true, false);
         }
+        if self.experimental_traditional_sack {
+            assert!(s.enable_hosted_elastic_tx());
+        }
         s.set_nagle_enabled(false);
         s.set_timeout((self.timeout_secs != 0).then(|| Duration::from_secs(self.timeout_secs)));
         s

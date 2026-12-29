@@ -253,8 +253,10 @@ impl Socket<'static> {
             return false;
         }
         let grew_rx = self.recv_capacity() < config.rx_bytes();
-        if !self.rx_buffer.grow_owned(config.rx_bytes())
-            || !self.tx_buffer.grow_owned(config.tx_bytes()) { return false; }
+        if !self.rx_buffer.grow_owned(config.rx_bytes()) { return false; }
+        if self.hosted_elastic_tx.is_some() {
+            self.hosted_elastic_tx = Some(config.tx_bytes());
+        } else if !self.tx_buffer.grow_owned(config.tx_bytes()) { return false; }
         // Retired bytes formerly at the end of the old ring are no longer
         // adjacent to the read cursor; never let FEC read them as history.
         #[cfg(feature = "repair-fec-experiment")]
@@ -1309,6 +1311,8 @@ pub struct Socket<'a> {
     experimental_tiered_rx: Option<crate::storage::experimental_payload::rx::RxQueue>,
     #[cfg(feature = "std")]
     hosted_pending: Option<HostedBufferConfig>,
+    #[cfg(feature = "std")]
+    hosted_elastic_tx: Option<usize>,
     rx_buffer: SocketBuffer<'a>,
     rx_lifetime: rx_lifecycle::Lifecycle,
     tx_buffer: SocketBuffer<'a>,
@@ -1496,6 +1500,8 @@ impl<'a> Socket<'a> {
             experimental_tiered_rx: None,
             #[cfg(feature = "std")]
             hosted_pending: None,
+            #[cfg(feature = "std")]
+            hosted_elastic_tx: None,
             tx_buffer,
             #[cfg(feature = "alloc")]
             lab_owned_tx: None,
@@ -1987,6 +1993,8 @@ impl<'a> Socket<'a> {
         self.lab_rack = LabRack::default();
         self.lab_rack_repairs = 0;
         #[cfg(feature = "alloc")]
+        let tx_capacity = self.send_capacity();
+        #[cfg(feature = "alloc")]
         if let Some(m) = self.lab_mature.as_mut() {
             let renegable_replay_on_rto = m.renegable_replay_on_rto;
             let (preserve_on_rto, head_rescue, head_only, head_bounded) =
@@ -2004,7 +2012,7 @@ impl<'a> Socket<'a> {
             let copy_loss_feedback = m.copy_loss_feedback.is_some();
             let (copy_stall_enabled, copy_stall_first_send) = (m.copy_stall_enabled, m.copy_stall_first_send);
             **m = lab_mature::Engine::default();
-            if provisioned_span { m.provision_send_span(self.tx_buffer.capacity()); }
+            if provisioned_span { m.provision_send_span(tx_capacity); }
             if cache_pipe { m.enable_cached_pipe(); }
             m.defer_ack_marks = defer_ack_marks;
             m.unsacked_index = indexed_rack.then(alloc::boxed::Box::default);
@@ -2047,7 +2055,7 @@ impl<'a> Socket<'a> {
             let fifo = obs.fifo_enabled;
             let train = obs.lab_fifo_train;
             **obs = lab_delivery::Sampler::default();
-            if provisioned_span { obs.provision_send_span(self.tx_buffer.capacity()); }
+            if provisioned_span { obs.provision_send_span(tx_capacity); }
             obs.journal_budget = budget;
             obs.select_fifo(fifo);
             if train { obs.enable_fifo_train(); }
@@ -2445,7 +2453,7 @@ impl<'a> Socket<'a> {
         if let Some(q) = &self.lab_sparse_tx { return q.room() != 0; }
         #[cfg(feature = "alloc")]
         if let Some(q) = &self.lab_owned_tx {return tx_admission::available(q.end,self.tx_buffer.window())!=0;}
-        !self.tx_buffer.is_full()
+        self.send_room() != 0
     }
 
     /// Return the maximum number of bytes inside the recv buffer.
@@ -2481,6 +2489,8 @@ impl<'a> Socket<'a> {
         if let Some(q)=&self.experimental_tiered_tx{return q.capacity()}
         #[cfg(feature = "alloc")]
         if let Some(q) = &self.lab_sparse_tx { return q.capacity(); }
+        #[cfg(feature = "std")]
+        if let Some(capacity) = self.hosted_elastic_tx { return capacity; }
         self.tx_buffer.capacity()
     }
 
@@ -2560,9 +2570,10 @@ impl<'a> Socket<'a> {
     pub fn enable_experimental_tiered_tx(&mut self,q:crate::storage::experimental_payload::tx::TxQueue)->bool{
         if !matches!(self.state,State::Established|State::CloseWait)
             || self.tx_queued()!=0 || self.lab_sparse_tx.is_some() || self.lab_owned_tx.is_some()
-            || self.experimental_tiered_tx.is_some() || q.capacity()!=self.tx_buffer.capacity()
+            || self.experimental_tiered_tx.is_some() || q.capacity()!=self.send_capacity()
             || !self.lab_mature.as_ref().is_some_and(|m|m.renegable_replay_on_rto)
         {return false}
+        self.hosted_elastic_tx = None;
         self.tx_buffer=SocketBuffer::new(alloc::vec::Vec::new());
         self.experimental_tiered_tx=Some(q);
         true
@@ -2683,6 +2694,55 @@ impl<'a> Socket<'a> {
         self.lab_sparse_tx.as_ref().is_some_and(|queue| queue.enabled)
     }
 
+    /// Physical capacity of the ordinary transmit ring, separate from the
+    /// configured logical send capacity and from OS resident memory.
+    #[cfg(feature = "std")]
+    pub fn hosted_tx_allocated_bytes(&self) -> usize { self.tx_buffer.capacity() }
+
+    /// Use elastic owned FIFO allocation for the hosted traditional-SACK
+    /// sender. The configured maximum stays unchanged; only the prefetch
+    /// queue is demand-limited. Already transmitted bytes remain until ACK.
+    #[cfg(feature = "std")]
+    pub fn enable_hosted_elastic_tx(&mut self) -> bool {
+        if self.state != State::Closed || self.tx_queued() != 0
+            || self.qtcp_sack_span.is_some() || self.experimental_tiered_tx.is_some()
+            || self.lab_sparse_tx.is_some() || self.lab_owned_tx.is_some()
+            || self.lab_brutal.is_none() { return false; }
+        let capacity = self.send_capacity();
+        if !self.tx_buffer.resize_owned_queue(capacity.min(2 * 1024 * 1024)) {return false;}
+        self.hosted_elastic_tx = Some(capacity);
+        true
+    }
+
+    #[cfg(feature = "std")]
+    fn hosted_tx_room(&self, capacity: usize) -> usize {
+        let queued = self.tx_queued();
+        let emitted = (self.tx_sent_frontier() - self.local_seq_no).min(queued);
+        let unsent = queued - emitted;
+        // 32ms of the current wire budget covers refill scheduling even on
+        // short RTT paths; a 2MiB floor covers cold-start rate increases.
+        let rate = self.lab_brutal.as_ref().map_or(0, |b| b.rate());
+        let prefetch = (rate / 250).min(usize::MAX as u64) as usize;
+        let room = capacity.saturating_sub(queued)
+            .min(prefetch.max(2 * 1024 * 1024).saturating_sub(unsent));
+        // Refill in useful batches rather than waking the writer per packet.
+        let quantum = (capacity / 4).clamp(1, 256 * 1024);
+        if unsent != 0 && room < quantum { 0 } else { room }
+    }
+
+    #[cfg(feature = "std")]
+    fn prepare_hosted_tx(&mut self, requested: usize) -> usize {
+        let Some(capacity) = self.hosted_elastic_tx else { return requested; };
+        let n = self.hosted_tx_room(capacity).min(requested);
+        let required = self.tx_buffer.len() + n;
+        if required > self.tx_buffer.capacity() {
+            let current = self.tx_buffer.capacity();
+            let next = required.max(current.saturating_add((current / 4).max(1024 * 1024))).min(capacity);
+            assert!(self.tx_buffer.resize_owned_queue(next));
+        }
+        n
+    }
+
     /// Bytes that can be enqueued without discarding any source data.
     pub fn send_room(&self) -> usize {
         if !self.may_send() { return 0; }
@@ -2692,6 +2752,8 @@ impl<'a> Socket<'a> {
         if let Some(q) = &self.lab_sparse_tx { return q.room(); }
         #[cfg(feature = "alloc")]
         if let Some(q) = &self.lab_owned_tx {return tx_admission::available(q.end,self.tx_buffer.window());}
+        #[cfg(feature = "std")]
+        if let Some(capacity) = self.hosted_elastic_tx { return self.hosted_tx_room(capacity); }
         self.tx_buffer.window()
     }
 
@@ -2744,6 +2806,8 @@ impl<'a> Socket<'a> {
     /// irrevocable receipt contract before any acknowledged payload.
     #[cfg(feature = "alloc")]
     pub fn lab_confirm_irrevocable_sack(&mut self, budget: usize, span_limit: usize, reclaim: bool) -> bool {
+        #[cfg(feature = "std")]
+        if self.hosted_elastic_tx.is_some() { return false; }
         if !matches!(self.state,State::Established|State::CloseWait) || !self.remote_has_sack
             || !self.lab_board_enabled || (self.lab_brutal.is_none() && self.lab_bbr.is_none())
             || self.tx_queued() != 0
@@ -2869,6 +2933,16 @@ impl<'a> Socket<'a> {
         if self.experimental_tiered_tx.is_some(){return Err(SendError::InvalidState)}
         #[cfg(feature = "alloc")]
         if self.lab_owned_tx.is_some() || self.lab_sparse_tx.is_some() { return Err(SendError::InvalidState); }
+        #[cfg(feature = "std")]
+        if self.hosted_elastic_tx.is_some() && self.may_send() {
+            let room = self.prepare_hosted_tx(usize::MAX);
+            return self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(|buf| {
+                let n = buf.len().min(room);
+                let (count, result) = f(&mut buf[..n]);
+                assert!(count <= n);
+                (count, result)
+            }));
+        }
         self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
     }
 
@@ -2899,6 +2973,11 @@ impl<'a> Socket<'a> {
             }
             return Ok(n);
         }
+        #[cfg(feature = "std")]
+        let data = if self.may_send() {
+            let n = self.prepare_hosted_tx(data.len());
+            &data[..n]
+        } else { data };
         self.send_impl(|tx_buffer| {
             let size = tx_buffer.enqueue_slice(data);
             (size, size)
@@ -2935,6 +3014,18 @@ impl<'a> Socket<'a> {
             }
             return Ok(n);
         }
+        #[cfg(feature = "std")]
+        if self.hosted_elastic_tx.is_some() {
+            if !self.may_send() { return Err(SendError::InvalidState); }
+            let mut total = 0;
+            for slice in slices {
+                if self.send_room() == 0 { break; }
+                let n = self.send_slice(slice)?;
+                total += n;
+                if n < slice.len() { break; }
+            }
+            return Ok(total);
+        }
         self.send_impl(|tx_buffer| {
             let mut total = 0;
             let mut slices=slices.into_iter();
@@ -2951,7 +3042,7 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     pub fn lab_enable_owned_tx(&mut self) -> bool {
         #[cfg(feature = "std")]
-        if self.experimental_tiered_tx.is_some(){return false}
+        if self.experimental_tiered_tx.is_some() || self.hosted_elastic_tx.is_some(){return false}
         if self.tx_queued() != 0 || self.lab_sparse_tx.is_some() { return false; }
         self.lab_owned_tx = Some(LabOwnedTx::default());
         true
@@ -3630,9 +3721,10 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     pub fn set_lab_delivery_journal(&mut self, enabled: bool) {
+        let capacity = self.send_capacity();
         if let Some(obs) = self.lab_delivery.as_mut() {
             if enabled {
-                obs.configure_journal(self.tx_buffer.capacity());
+                obs.configure_journal(capacity);
             } else {
                 obs.select_fifo(false);
                 obs.journal_budget = None;
@@ -7825,6 +7917,10 @@ impl<'a> Socket<'a> {
                 self.lab_pacer.mark_credit_idle();
             }
         }
+        #[cfg(all(feature = "std", feature = "async"))]
+        if self.hosted_elastic_tx.is_some() && !repr.payload.is_empty() && self.send_room() != 0 {
+            self.tx_waker.wake();
+        }
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
 
@@ -8677,6 +8773,56 @@ mod test {
         assert_eq!(s.rx_buffer.get_unallocated(2,3),b"ooo");
         assert_eq!(s.tx_buffer.get_allocated(0,9),b"tls reply");
         assert!(s.promote_hosted());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn hosted_elastic_tx_limits_unsent_without_limiting_logical_flight() {
+        let mib = 1024 * 1024;
+        let config=HostedBufferConfig::new(16*mib,16*mib).unwrap();
+        let mut s=Socket::new_hosted(config);
+        assert!(s.set_fixed_brutal(1_000_000_000,SmartBrutalConfig::default()));
+        assert!(s.set_experimental_traditional_sack());
+        assert!(s.enable_hosted_elastic_tx());
+        assert_eq!(s.send_capacity(),16*mib);
+        assert_eq!(s.hosted_tx_allocated_bytes(),2*mib);
+        s.state=State::Established;
+        s.local_seq_no=TcpSeqNumber(123);
+        s.remote_last_seq=s.local_seq_no;
+        let data=vec![42;8*mib];
+        let n=s.send_slice(&data).unwrap();
+        assert!(n>=2*mib && n<8*mib);
+        assert_eq!(s.send_room(),0);
+        let first=s.tx_buffer.capacity();
+        s.remote_last_seq=s.local_seq_no+n;
+        let m=s.send_slice(&data).unwrap();
+        assert!(m>0);
+        assert!(s.tx_buffer.capacity()>first);
+        assert_eq!(s.send_queue(),n+m);
+        let mut read=vec![0;n+m];
+        assert_eq!(s.tx_buffer.read_allocated(0,&mut read),n+m);
+        assert_eq!(read,vec![42;n+m]);
+        // Rewinding the dispatch cursor for repair does not change what
+        // the application is allowed to prefetch.
+        s.tx_saved_high=Some(s.remote_last_seq);
+        s.remote_last_seq=s.local_seq_no;
+        assert_eq!(s.send_room(),0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn hosted_elastic_pending_promotes_logical_capacity_only() {
+        let config=HostedBufferConfig::new(16*1024*1024,16*1024*1024).unwrap();
+        let mut s=Socket::new_hosted_pending(config);
+        assert!(s.set_smart_brutal(SmartBrutalConfig::default()));
+        assert!(s.set_experimental_traditional_sack());
+        assert!(s.enable_hosted_elastic_tx());
+        s.state=State::Established;
+        assert_eq!(s.send_slice(b"tls pending").unwrap(),11);
+        assert!(s.promote_hosted());
+        assert_eq!(s.send_capacity(),config.tx_bytes());
+        assert_eq!(s.hosted_tx_allocated_bytes(),128*1024);
+        assert_eq!(s.tx_buffer.get_allocated(0,11),b"tls pending");
     }
 
     fn socket() -> TestSocket {

@@ -109,6 +109,37 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
 #[cfg(feature = "alloc")]
 impl RingBuffer<'_, u8> {
+    /// Resize owned FIFO storage, preserving only the live queue. Unlike
+    /// grow_owned, this must not be used for an RX reassembly ring.
+    pub(crate) fn resize_owned_queue(&mut self, capacity: usize) -> bool {
+        if capacity < self.length || !matches!(&self.storage, ManagedSlice::Owned(_)) {
+            return false;
+        }
+        let old = self.capacity();
+        if capacity == old { return true; }
+        if capacity > old {
+            // Keep the allocation and cursor when growing. Only a wrapped
+            // live prefix needs relocating into the new tail. On hosts that
+            // can remap a large allocation this avoids copying the entire
+            // outstanding flight and doubling its physical memory.
+            let ManagedSlice::Owned(storage) = &mut self.storage else { return false; };
+            let wrapped = self.length.saturating_sub(old - self.read_at);
+            storage.reserve_exact(capacity - old);
+            storage.resize(capacity, 0);
+            let moved = wrapped.min(capacity - old);
+            storage.copy_within(..moved, old);
+            storage.copy_within(moved..wrapped, 0);
+            return true;
+        }
+        let mut storage = alloc::vec![0; capacity];
+        let first = self.length.min(old - self.read_at);
+        storage[..first].copy_from_slice(&self.storage[self.read_at..self.read_at + first]);
+        storage[first..self.length].copy_from_slice(&self.storage[..self.length - first]);
+        self.storage = ManagedSlice::Owned(storage);
+        self.read_at = 0;
+        true
+    }
+
     /// Expand owned byte storage without changing the logical queue or
     /// any reassembly offsets in the unallocated portion of the old ring.
     pub(crate) fn grow_owned(&mut self, capacity: usize) -> bool {
@@ -413,6 +444,37 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn resize_owned_fifo_preserves_wrapped_live_queue() {
+        let mut ring=RingBuffer::new(vec![0u8;8]);
+        assert_eq!(ring.enqueue_slice(b"abcdef"),6);
+        ring.dequeue_allocated(5);
+        assert_eq!(ring.enqueue_slice(b"ghijk"),5);
+        assert!(!ring.resize_owned_queue(5));
+        assert!(ring.resize_owned_queue(6));
+        let mut live=[0;6];
+        assert_eq!(ring.read_allocated(0,&mut live),6);
+        assert_eq!(&live,b"fghijk");
+        assert!(ring.resize_owned_queue(16));
+        assert_eq!(ring.read_allocated(0,&mut live),6);
+        assert_eq!(&live,b"fghijk");
+    }
+
+    #[test]
+    fn resize_owned_fifo_grows_across_partial_wrapped_prefix() {
+        let mut ring=RingBuffer::new(vec![0u8;8]);
+        assert_eq!(ring.enqueue_slice(b"abcdef"),6);
+        ring.dequeue_allocated(5);
+        assert_eq!(ring.enqueue_slice(b"ghijklm"),7);
+        assert!(ring.resize_owned_queue(9));
+        let mut live=[0;8];
+        assert_eq!(ring.read_allocated(0,&mut live),8);
+        assert_eq!(&live,b"fghijklm");
+        assert!(ring.resize_owned_queue(20));
+        assert_eq!(ring.read_allocated(0,&mut live),8);
+        assert_eq!(&live,b"fghijklm");
+    }
 
     #[test]
     fn growth_preserves_wrapped_queue_and_uncommitted_bytes() {
