@@ -30,6 +30,8 @@ pub struct Settings {
     pub listen: Option<SocketAddr>,
     pub target: Option<SocketAddr>,
     pub dynamic: bool,
+    pub virtual_ip: Option<IpAddr>,
+    pub transparent: bool,
     pub socks_auth: Option<SocksAuth>,
     pub services: BTreeMap<String, Service>,
     pub forwards: BTreeMap<String, Forward>,
@@ -50,6 +52,9 @@ struct FileConfig {
     #[serde(skip)]
     mode: Mode,
     peer: Option<IpAddr>,
+    virtual_ip: Option<IpAddr>,
+    #[serde(default)]
+    transparent: bool,
     port: u16,
     interface: Option<String>,
     transport_namespace: Option<String>,
@@ -387,7 +392,18 @@ impl FileConfig {
         if self.peer.is_some_and(|peer| peer.is_unspecified() || self.local_ip.is_some_and(|local| local.is_ipv4() != peer.is_ipv4() || local.is_unspecified())) {
             return Err("peer and local_ip must have the same IP family and use concrete addresses".into());
         }
-        if self.services.is_empty() && self.forwards.is_empty() {
+        if let Some(ip) = self.virtual_ip {
+            if self.mode != Mode::Dial || self.protocol != Protocol::H2 {
+                return Err("virtual_ip requires an H2 dial peer".into());
+            }
+            if !super::transparent::valid_virtual_ip(ip) || self.peer == Some(ip) || self.local_ip == Some(ip) {
+                return Err("virtual_ip must be a distinct private IPv4 or unique-local IPv6 address".into());
+            }
+        }
+        if self.transparent && (self.mode != Mode::Accept || self.protocol != Protocol::H2 || self.clients.is_none()) {
+            return Err("transparent port routing requires an H2 listener and explicit authenticated clients".into());
+        }
+        if self.services.is_empty() && self.forwards.is_empty() && self.virtual_ip.is_none() && !self.transparent {
             return Err("define at least one [services.NAME] or [forwards.NAME]".into());
         }
         for (name, service) in &self.services {
@@ -415,6 +431,9 @@ impl FileConfig {
             if self.mode != Mode::Accept { return Err("clients is accept-only".into()); }
             for (identity, client) in clients {
                 services::validate_name(identity)?;
+                if client.ports.contains(&0) || (!client.ports.is_empty() && !self.transparent) {
+                    return Err(format!("clients.{identity}.ports requires transparent listener and nonzero ports").into());
+                }
                 for service in &client.services {
                     if !self.services.contains_key(service) {
                         return Err(format!("clients.{identity}.services references unknown published service {service}").into());
@@ -427,7 +446,7 @@ impl FileConfig {
     }
 
     fn has_dynamic(&self) -> bool {
-        self.services.values().any(|service| service.dynamic) || self.forwards.values().any(|forward| forward.dynamic)
+        self.virtual_ip.is_some() || self.transparent || self.services.values().any(|service| service.dynamic) || self.forwards.values().any(|forward| forward.dynamic)
     }
 }
 
@@ -513,6 +532,35 @@ impl Settings {
         Self::from_root(root, base)
     }
 
+    /// Managed topology has a single local key supplied by bootstrap, not by
+    /// the remote configuration. An empty approved topology is valid.
+    pub(crate) fn managed(text: &str, key: &Path) -> Result<Vec<(String, Self)>, Error> {
+        if text.trim().is_empty() { return Ok(Vec::new()); }
+        let mut root: RootConfig = toml::from_str(text)?;
+        if !root.services.is_empty() || !root.forwards.is_empty() || root.listen.as_ref().is_some_and(|c| c.protocol!=Protocol::H2 || !c.transparent)
+           || root.peers.values().any(|c| c.protocol!=Protocol::H2 || c.virtual_ip.is_none()) {
+            return Err("managed topology requires transparent H2 and port ACLs".into());
+        }
+        if let Some(listen)=root.listen.as_mut() { listen.tls.get_or_insert_with(TlsSpec::default).key=Some(key.to_owned()); }
+        for peer in root.peers.values_mut(){ peer.tls.get_or_insert_with(TlsSpec::default).key=Some(key.to_owned()); }
+        // A managed Mac may have an existing VPN default route. Preserve
+        // its explicitly configured local physical transport interface;
+        // the controller owns topology, not the host's network hardware.
+        #[cfg(target_os = "macos")]
+        if let Ok(interface) = std::env::var("APEIRON_MANAGED_INTERFACE") {
+            if !interface.is_empty() {
+                if let Some(listen) = root.listen.as_mut() {
+                    listen.interface.get_or_insert_with(|| interface.clone());
+                }
+                for peer in root.peers.values_mut() {
+                    peer.interface.get_or_insert_with(|| interface.clone());
+                }
+            }
+        }
+
+        Self::from_root(root, key.parent().unwrap_or(Path::new(".")))
+    }
+
     fn from_root(root: RootConfig, base: &Path) -> Result<Vec<(String, Self)>, Error> {
         let (defaults, endpoints) = root.partition()?;
         let mut groups = Vec::new();
@@ -523,6 +571,13 @@ impl Settings {
         }
         for (index, (name, a)) in groups.iter().enumerate() {
             for (other, b) in &groups[..index] {
+                if a.virtual_ip.is_some() && a.virtual_ip == b.virtual_ip {
+                    return Err(format!("{name} and {other} use the same virtual_ip").into());
+                }
+                if a.virtual_ip.is_some_and(|ip| b.peer_ip == Some(ip) || b.local_ip == ip)
+                    || b.virtual_ip.is_some_and(|ip| a.peer_ip == Some(ip) || a.local_ip == ip) {
+                    return Err(format!("{name} and {other}: virtual_ip conflicts with transport address").into());
+                }
                 if a.transport_namespace == b.transport_namespace && a.mode == b.mode && a.local_ip.is_ipv4() == b.local_ip.is_ipv4() && (a.local_ip == b.local_ip || a.local_ip.is_unspecified() || b.local_ip.is_unspecified()) && (a.interface == b.interface || a.interface.is_empty() || b.interface.is_empty())
                     && a.wire_port == b.wire_port && (a.mode == Mode::Accept || a.peer_ip == b.peer_ip) {
                     return Err(format!("{name} conflicts with {other}; combine their named services in one peer configuration").into());
@@ -570,13 +625,14 @@ impl Settings {
             for effective in service_tuning.values().chain(forward_tuning.values()) {
                 if !profiles.contains(effective) { profiles.push(*effective); }
             }
+            if config.virtual_ip.is_some() && !profiles.contains(&tuning) { profiles.push(tuning); }
             if profiles.len() > config.max_connections {
                 return Err("H2 distinct service tuning profiles exceed max_connections".into());
             }
         }
         Ok(Self {
             protocol: config.protocol, mode: config.mode, interface, transport_namespace: config.transport_namespace, local_ip, dual_stack, peer_ip: config.peer,
-            wire_port: config.port, listen: None, target: None, dynamic: false,
+            wire_port: config.port, listen: None, target: None, dynamic: false, virtual_ip: config.virtual_ip, transparent: config.transparent,
             socks_auth: None, services: config.services, forwards: config.forwards, tls, client_permissions, manage_firewall: config.manage_firewall,
             max_connections: config.max_connections, tuning, send_cache, service_tuning, forward_tuning,
         })
@@ -602,7 +658,7 @@ impl Settings {
             protocol, mode, interface: interface.clone(), transport_namespace: None, local_ip: local_ip.parse()?, dual_stack:false,
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
-            dynamic: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
+            dynamic: false, virtual_ip: None, transparent: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
             max_connections: default_connections(), tuning: Tuning { fixed_bps, fec_enabled: false, ..Tuning::default() }, send_cache: None, service_tuning: BTreeMap::new(), forward_tuning: BTreeMap::new(),
         })
     }

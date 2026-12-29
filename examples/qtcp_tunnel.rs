@@ -54,8 +54,14 @@ mod socks5;
 #[path = "tunnel/tuning.rs"]
 mod tuning;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "tunnel/transparent.rs"]
+mod transparent;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/tls_config.rs"]
 mod tls_config;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "tunnel/enrollment.rs"]
+mod enrollment;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> { linux::run() }
@@ -354,13 +360,13 @@ mod linux {
         }
     }
 
-    async fn serve(group: String, config: Settings) -> Result<(), Error> {
+    pub(crate) async fn serve(group: String, config: Settings) -> Result<(), Error> {
         // Bind every local port first: partial startup cannot leave a
         // firewall rule or device behind if a second mapping fails.
         let mut listeners = Vec::new();
         let mut reverse_listeners = BTreeMap::new();
         if config.mode == Mode::Dial {
-            if config.services.is_empty() && config.forwards.is_empty() {
+            if config.services.is_empty() && config.forwards.is_empty() && config.virtual_ip.is_none() {
                 let addr = config.listen.ok_or("missing local listener")?;
                 listeners.push((None, None, TcpListener::bind(addr).await?, config.dynamic, config.socks_auth.clone(), config.tuning));
             } else {
@@ -412,6 +418,28 @@ mod linux {
                 tasks.spawn(listen_service(listener, service, dynamic, auth, dialer.clone(),
                     config.tls.clone(), config.protocol, slots.clone(), tuning, get_session(tuning)));
             }
+            if let Some(ip) = config.virtual_ip {
+                let mut ingress = super::transparent::Ingress::bind(ip)?;
+                let session = get_session(config.tuning).ok_or("transparent ingress requires H2")?;
+                eprintln!("transparent [{group}] listening on {ip}:*");
+                tasks.spawn(async move {
+                    loop {
+                        let (mut local, target) = ingress.accept().await?;
+                        let session = session.clone();
+                        tokio::spawn(async move {
+                            let result: Result<(), Error> = async {
+                                let authority = target.to_string().parse()?;
+                                let (reply, send) = session.open(Some(&authority), None, false).await?;
+                                local.set_nodelay(true)?;
+                                http2::forward(&mut local, reply, send, false, &mut false).await
+                            }.await;
+                            if let Err(e) = result { eprintln!("transparent {target}: {e}"); }
+                        });
+                    }
+                    #[allow(unreachable_code)]
+                    Ok(())
+                });
+            }
             for (name, service) in &config.services {
                 let target = service.target.ok_or("missing reverse target")?;
                 let tuning = config.service_tuning[name];
@@ -425,7 +453,7 @@ mod linux {
             Err("qtcp local listener stopped".into())
         } else {
             let mut reverse_tasks = tokio::task::JoinSet::new();
-            let routing = if config.services.is_empty() && config.forwards.is_empty() {
+            let routing = if config.services.is_empty() && config.forwards.is_empty() && !config.transparent {
                 Routing::Single(config.target.map_or(Egress::Dynamic, Egress::Fixed))
             } else {
                 let services = config.services.iter().map(|(name, service)| {
@@ -443,7 +471,7 @@ mod linux {
                     eprintln!("forward [{group}/{name}] listening on {} for client {client}/{}", listener.local_addr()?, forward.service);
                     reverse_tasks.spawn(broker.clone().listen(listener));
                 }
-                Routing::Named(Arc::new(NamedRoutes { services, forwards }))
+                Routing::Named(Arc::new(NamedRoutes { services, forwards, transparent: config.transparent }))
             };
             let group_tuning = config.tuning;
             loop {
@@ -479,7 +507,7 @@ mod linux {
     }
 
     #[cfg(target_os = "macos")]
-    fn unblock_shutdown_signals() -> std::io::Result<()> {
+    pub(crate) fn unblock_shutdown_signals() -> std::io::Result<()> {
         let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
         let rc = unsafe {
             if libc::sigemptyset(set.as_mut_ptr()) != 0 ||
@@ -518,6 +546,9 @@ mod linux {
     #[tokio::main(flavor = "current_thread")]
     pub async fn run() -> Result<(), Error> {
         let args: Vec<_> = std::env::args().skip(1).collect();
+        if args.iter().any(|a| a=="--controller") && args.iter().any(|a|a=="-c"||a=="--config") {
+            return Err("local and controller modes are mutually exclusive".into());
+        }
         let groups = match args.as_slice() {
             [flag] if flag == "--print-default-buffers" => {
                 let b = Tuning::default().buffers;
@@ -526,9 +557,10 @@ mod linux {
             }
             [command,path] if command=="keygen" => {println!("{}",super::tls_config::generate_key(path)?);return Ok(());}
             [command,path] if command=="fingerprint" => {println!("{}",super::tls_config::fingerprint_file(path)?);return Ok(());}
+            [flag, url, rest @ ..] if flag == "--controller" => return super::enrollment::run(url,rest).await,
             [flag, path] if flag == "-c" || flag == "--config" => Settings::load_all(Path::new(path))?,
             [flag] if flag == "-h" || flag == "--help" => {
-                println!("Usage: qtcp_tunnel -c config.toml\n       qtcp_tunnel keygen key.pem\n       qtcp_tunnel fingerprint key.pem\nSee examples/TUNNELS.md. The legacy positional invocation is still supported.");
+                println!("Usage: qtcp_tunnel -c config.toml\n       qtcp_tunnel --controller HTTPS_URL#SHA256:...\n       qtcp_tunnel keygen key.pem\n       qtcp_tunnel fingerprint key.pem\nSee examples/TUNNELS.md. The legacy positional invocation is still supported.");
                 return Ok(());
             }
             [] => Settings::load_all(Path::new("qtcp.toml"))?,

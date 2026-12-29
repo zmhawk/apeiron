@@ -50,6 +50,12 @@ fn identity_from_key(provider:&CryptoProvider,path:&str)->Result<Arc<CertifiedKe
     Ok(Arc::new(CertifiedKey::new(vec![raw],signing)))
 }
 
+/// Reuse the tunnel identity for control-plane proof of possession.
+pub(crate) fn enrollment_identity(path: &str) -> Result<Arc<CertifiedKey>, Error> {
+    ensure_key(path)?;
+    identity_from_key(&provider(), path)
+}
+
 pub fn fingerprint_file(path:&str)->Result<Fingerprint,Error>{
     let public_keys=rustls_pemfile::public_keys(&mut BufReader::new(File::open(path)?))
         .collect::<Result<Vec<_>,_>>()?;

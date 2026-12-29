@@ -482,10 +482,29 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
                 continue;
             }
         };
-        let Some(egress) = routing.select(name, reverse) else {
-            let status = if routing.is_forbidden(name, reverse) { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND };
-            reject(&mut reply,status);
-            continue;
+        // An unnamed CONNECT with a private literal destination identifies
+        // a virtual-node port. The server connects only to the local port
+        // granted by the authenticated client ACL.
+        let transparent = if routing.is_named() && name.is_none() && !reverse && req.uri().scheme().is_none()
+            && req.uri().path_and_query().is_none() {
+            req.uri().authority().and_then(requested_target).and_then(|(host, port)| {
+                let ip = host.parse::<std::net::IpAddr>().ok()?;
+                super::transparent::valid_virtual_ip(ip).then_some(port)
+            })
+        } else { None };
+        let egress = if let Some(port) = transparent {
+            let Some(target) = routing.select_port(port) else {
+                reject(&mut reply, StatusCode::FORBIDDEN);
+                continue;
+            };
+            Egress::Fixed(target)
+        } else {
+            let Some(egress) = routing.select(name, reverse) else {
+                let status = if routing.is_forbidden(name, reverse) { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND };
+                reject(&mut reply,status);
+                continue;
+            };
+            egress
         };
         let egress = match egress {
             Egress::Reverse(broker) if reverse && req.uri().authority().is_some_and(|a| a.as_str() == AUTHORITY) => {
@@ -518,7 +537,7 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             }
         };
         let target = match (egress, req.uri().authority()) {
-            (Egress::Fixed(addr), Some(authority)) if authority.as_str() == AUTHORITY =>
+            (Egress::Fixed(addr), Some(authority)) if authority.as_str() == AUTHORITY || transparent.is_some() =>
                 Some((addr.ip().to_string(), addr.port())),
             (Egress::Dynamic, Some(authority)) if req.uri().scheme().is_none()
                 && req.uri().path_and_query().is_none() => requested_target(authority),
@@ -530,7 +549,13 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
         };
         tokio::spawn(async move {
             let result: Result<(), Error> = async {
-                let Some(connected)=until_reset(&mut reply,timeout(SETUP,TcpStream::connect((host.as_str(),port)))).await
+                let connect = async {
+                    if transparent.is_some() {
+                        let local = [std::net::SocketAddr::from(([127,0,0,1],port)),std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST,port))];
+                        TcpStream::connect(&local[..]).await
+                    } else { TcpStream::connect((host.as_str(),port)).await }
+                };
+                let Some(connected)=until_reset(&mut reply,timeout(SETUP,connect)).await
                     else {return Ok(())};
                 let Ok(Ok(mut upstream))=connected else {
                     reject(&mut reply,StatusCode::BAD_GATEWAY);

@@ -1,0 +1,31 @@
+# Apeiron Web UI
+
+集中管理 Apeiron Tunnel 节点、虚拟 IP 与 TCP 端口 ACL。Go、SQLite、Vue 3，前端内嵌于单一二进制。
+
+## 构建
+
+在本目录执行：
+
+```sh
+(cd web && npm ci && npm run build)
+go test ./...
+go build -trimpath -o apeiron-webui .
+```
+
+## 启动
+
+```sh
+./apeiron-webui --listen 100.64.0.10:19092 --db catalog.db \
+  --tls-cert cert.pem --tls-key key.pem
+```
+
+将监听地址替换为控制中心的 Tailscale 地址，证书须匹配该地址；如使用域名，另指定 `--public-host 域名:端口`。管理操作仅允许控制中心本机。控制中心签名密钥和 FEC 密钥保存在 SQLite 数据库中，应妥善备份。
+
+## 使用
+
+1. 打开控制中心面板，复制节点注册命令，在每个节点启动 Tunnel。使用私有 CA 时附加 `--ca ca.pem`。
+2. 批准节点，选择其用于隧道连接的地址。
+3. 创建 ACL，多选来源节点、目标节点及允许访问的 TCP 端口。
+4. 在来源节点直接使用目标节点虚拟 IP 和端口，例如 `ssh user@10.250.0.2`。
+
+详见 [透明 TCP 与集中管理](../../TRANSPARENT.md)。

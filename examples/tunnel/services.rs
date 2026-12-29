@@ -24,6 +24,7 @@ pub enum Egress {
 #[derive(Default)]
 pub struct NamedRoutes {
     pub services: BTreeMap<String, Egress>,
+    pub transparent: bool,
     // Reverse registrations are scoped by the authenticated client identity
     // first, then the remote service name, never by service name alone.
     pub forwards: BTreeMap<String, BTreeMap<String, Egress>>,
@@ -33,7 +34,7 @@ pub struct NamedRoutes {
 pub enum Routing {
     Single(Egress),
     Named(Arc<NamedRoutes>),
-    Restricted(Arc<NamedRoutes>, Arc<BTreeSet<String>>, Arc<str>),
+    Restricted(Arc<NamedRoutes>, Arc<BTreeSet<String>>, Arc<str>, Arc<BTreeSet<u16>>),
 }
 impl Routing {
     pub fn select(&self, name: Option<&str>, reverse: bool) -> Option<Egress> {
@@ -43,26 +44,33 @@ impl Routing {
             Self::Restricted(..)=>Scope::Restricted,
         };
         let allowed=match (self,name) {
-            (Self::Restricted(_,allowed,_),Some(name))=>allowed.contains(name),
+            (Self::Restricted(_,allowed,_,_),Some(name))=>allowed.contains(name),
             _=>false,
         };
         let action=route_policy::lookup(scope,name.is_some(),reverse,allowed);
         let route=match (action,self,name) {
             (Lookup::Single,Self::Single(route),None)=>Some(route),
             (Lookup::Forward,Self::Named(routes),Some(name))|
-            (Lookup::Forward,Self::Restricted(routes,_,_),Some(name))=>routes.services.get(name),
-            (Lookup::Reverse,Self::Restricted(routes,_,client),Some(name))=>
+            (Lookup::Forward,Self::Restricted(routes,_,_,_),Some(name))=>routes.services.get(name),
+            (Lookup::Reverse,Self::Restricted(routes,_,client,_),Some(name))=>
                 routes.forwards.get(client.as_ref())?.get(name),
             _=>None,
         }?;
         route_policy::entry_matches(action,matches!(route,Egress::Reverse(_))).then(||route.clone())
     }
 
+    /// Only the authenticated client's explicit port ACL grants local access.
+    pub fn select_port(&self, port: u16) -> Option<SocketAddr> {
+        let Self::Restricted(routes, _, _, ports) = self else { return None; };
+        (routes.transparent && port != 0 && ports.contains(&port))
+            .then(|| SocketAddr::from(([127,0,0,1], port)))
+    }
+
     pub fn is_named(&self) -> bool { !matches!(self, Self::Single(_)) }
 
-    pub fn restrict(self, allowed: Arc<BTreeSet<String>>, client: Arc<str>) -> io::Result<Self> {
+    pub fn restrict(self, allowed: Arc<BTreeSet<String>>, client: Arc<str>, ports: Arc<BTreeSet<u16>>) -> io::Result<Self> {
         match self {
-            Self::Named(routes) => Ok(Self::Restricted(routes, allowed, client)),
+            Self::Named(routes) => Ok(Self::Restricted(routes, allowed, client, ports)),
             _ => Err(io::Error::new(io::ErrorKind::PermissionDenied, "client permissions require named routes")),
         }
     }
@@ -70,10 +78,10 @@ impl Routing {
     pub fn is_forbidden(&self, name: Option<&str>, reverse: bool) -> bool {
         let Some(name) = name else { return false; };
         match self {
-            Self::Restricted(routes, _, client) if reverse =>
+            Self::Restricted(routes, _, client, _) if reverse =>
                 routes.forwards.values().any(|r| r.contains_key(name))
                     && !routes.forwards.get(client.as_ref()).is_some_and(|r| r.contains_key(name)),
-            Self::Restricted(routes, allowed, _) =>
+            Self::Restricted(routes, allowed, _, _) =>
                 routes.services.contains_key(name) && !allowed.contains(name),
             Self::Named(routes) if reverse => routes.forwards.values().any(|r| r.contains_key(name)),
             _ => false,
@@ -137,25 +145,44 @@ mod tests {
         let fixed=Egress::Fixed("127.0.0.1:80".parse().unwrap());
         let reverse=Egress::Reverse(Arc::new(super::super::reverse::Broker::default()));
         let named=Routing::Named(Arc::new(NamedRoutes {
+            transparent:false,
             services:BTreeMap::from([("same".into(),fixed.clone()),("wrong".into(),reverse.clone())]),
             forwards:BTreeMap::from([
                 ("a".into(),BTreeMap::from([("same".into(),reverse.clone()),("wrong".into(),fixed.clone())])),
                 ("b".into(),BTreeMap::from([("only_b".into(),reverse.clone())])),
             ]),
         }));
-        let a=named.clone().restrict(Arc::new(BTreeSet::from(["same".into(),"wrong".into()])),Arc::from("a")).unwrap();
+        let a=named.clone().restrict(Arc::new(BTreeSet::from(["same".into(),"wrong".into()])),Arc::from("a"),Arc::new(BTreeSet::new())).unwrap();
         assert!(matches!(a.select(Some("same"),false),Some(Egress::Fixed(_))));
         assert!(matches!(a.select(Some("same"),true),Some(Egress::Reverse(_))));
         assert!(a.select(Some("wrong"),true).is_none());
         assert!(a.select(Some("wrong"),false).is_none());
         assert!(a.select(Some("only_b"),true).is_none());
         assert!(a.select(None,false).is_none());
-        let b=named.clone().restrict(Arc::new(BTreeSet::new()),Arc::from("b")).unwrap();
+        let b=named.clone().restrict(Arc::new(BTreeSet::new()),Arc::from("b"),Arc::new(BTreeSet::new())).unwrap();
         assert!(b.select(Some("same"),false).is_none());
         assert!(b.select(Some("same"),true).is_none());
         assert!(matches!(b.select(Some("only_b"),true),Some(Egress::Reverse(_))));
         assert!(named.select(Some("same"),true).is_none());
         assert!(Routing::Single(reverse).select(None,false).is_none());
+    }
+
+    #[test]
+    fn transparent_port_selection_requires_explicit_port_acl() {
+        let named = Routing::Named(Arc::new(NamedRoutes {
+            transparent: true,
+            ..Default::default()
+        }));
+        assert!(named.select_port(443).is_none());
+        let allowed = named.clone().restrict(Arc::new(BTreeSet::new()), Arc::from("client"), Arc::new(BTreeSet::from([443,22]))).unwrap();
+        assert_eq!(allowed.select_port(443), Some("127.0.0.1:443".parse().unwrap()));
+        assert_eq!(allowed.select_port(22), Some("127.0.0.1:22".parse().unwrap()));
+        assert!(allowed.select_port(80).is_none());
+        assert!(allowed.select_port(0).is_none());
+        let denied = named.restrict(Arc::new(BTreeSet::from(["web".into()])), Arc::from("other"), Arc::new(BTreeSet::new())).unwrap();
+        assert!(denied.select_port(443).is_none());
+        let disabled = Routing::Named(Arc::new(NamedRoutes::default())).restrict(Arc::new(BTreeSet::new()), Arc::from("client"), Arc::new(BTreeSet::from([443]))).unwrap();
+        assert!(disabled.select_port(443).is_none());
     }
 
     #[test]

@@ -1,0 +1,124 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestManagedPull(t *testing.T) {
+	db, e := openDB(filepath.Join(t.TempDir(), "db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	key, e := managedIdentity(db)
+	if e != nil {
+		t.Fatal(e)
+	}
+	a := &app{db: db, controllerKey: key}
+	h := a.handler("127.0.0.1:19092")
+	call := func(method, path string, body any, status int, tls bool) *httptest.ResponseRecorder {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		scheme := "http"
+		if tls {
+			scheme = "https"
+		}
+		r := httptest.NewRequest(method, scheme+"://127.0.0.1:19092"+path, bytes.NewReader(b))
+		r.Header.Set("Content-Type", "application/json")
+		r.RemoteAddr = "127.0.0.1:1234"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s %s: %d want %d: %s", method, path, w.Code, status, w.Body.String())
+		}
+		return w
+	}
+	type actor struct {
+		pub  []byte
+		priv ed25519.PrivateKey
+		fp   string
+	}
+	actors := []actor{}
+	proof := func(who actor, domain string, data []byte) enrollmentProof {
+		var c challengeResponse
+		json.Unmarshal(call("POST", "/api/enrollment/challenge", map[string]any{}, 200, true).Body.Bytes(), &c)
+		nonce, _ := raw64.DecodeString(c.Nonce)
+		return enrollmentProof{c.Nonce, raw64.EncodeToString(who.pub), raw64.EncodeToString(data), raw64.EncodeToString(ed25519.Sign(who.priv, append(append([]byte(domain), nonce...), data...)))}
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		p, k, _ := ed25519.GenerateKey(rand.Reader)
+		spki, _ := x509.MarshalPKIXPublicKey(p)
+		who := actor{spki, k, fingerprintOf(spki)}
+		actors = append(actors, who)
+		md, _ := json.Marshal(enrollmentPayload{Name: name, Addresses: []string{"192.0.2." + string(rune('1'+len(actors)))}, ListenPort: 41000, Protocol: "h2"})
+		call("POST", "/api/enrollment/register", proof(who, enrollmentDomain, md), 200, true)
+	}
+	pull := func(who actor) managedConfig {
+		req := proof(who, pullDomain, []byte("{}"))
+		w := call("POST", "/api/config/pull", req, 200, true)
+		var s signedConfig
+		json.Unmarshal(w.Body.Bytes(), &s)
+		data, _ := raw64.DecodeString(s.Payload)
+		sig, _ := raw64.DecodeString(s.Signature)
+		pub, _ := raw64.DecodeString(s.PublicKey)
+		if !ed25519.Verify(key.Public().(ed25519.PublicKey), append([]byte(configDomain), data...), sig) || fingerprintOf(pub) != controllerFingerprint(key) {
+			t.Fatal("bad signature")
+		}
+		var p managedConfig
+		json.Unmarshal(data, &p)
+		if p.Nonce != req.Nonce || p.Fingerprint != who.fp {
+			t.Fatal("incorrect binding")
+		}
+		call("POST", "/api/config/pull", req, 401, true)
+		return p
+	}
+	if p := pull(actors[0]); p.Status != "pending" || p.Config != "" {
+		t.Fatal(p)
+	}
+	for _, id := range []string{"1", "2", "3"} {
+		call("PUT", "/api/nodes/"+id+"/approval", map[string]string{"status": "approved"}, 200, true)
+	}
+	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{1}, TargetNodeIDs: []int64{2}, Ports: []int{22, 443}}, 201, true)
+	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{1}, TargetNodeIDs: []int64{2, 3}, Ports: []int{1080}}, 201, true)
+	aconf, bconf, cconf := pull(actors[0]), pull(actors[1]), pull(actors[2])
+	if !strings.Contains(aconf.Config, "[peers.node_2]") || !strings.Contains(aconf.Config, "[peers.node_3]") || strings.Contains(aconf.Config, "[listen]") {
+		t.Fatal("wrong outbound peers")
+	}
+	if !strings.Contains(bconf.Config, "ports = [22,443,1080]") || !strings.Contains(cconf.Config, "ports = [1080]") || strings.Contains(bconf.Config, actors[2].fp) {
+		t.Fatal("wrong inbound ACL")
+	}
+	if aconf.Config != pull(actors[0]).Config {
+		t.Fatal("unstable config")
+	}
+	call("POST", "/api/config/pull", proof(actors[0], pullDomain, []byte("{}")), 403, false)
+	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "rejected"}, 200, true)
+	if p := pull(actors[0]); p.Status != "rejected" || p.Config != "" {
+		t.Fatal("revocation failed")
+	}
+	if p := pull(actors[1]); p.Config != "" {
+		t.Fatal("peer revocation failed")
+	}
+}
+
+func TestManagedListenerFamilyUsesSelectedAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		addresses []string
+		expected  string
+	}{
+		{[]string{"192.0.2.1"}, "0.0.0.0"},
+		{[]string{"2001:db8::1"}, "::"},
+		{[]string{"192.0.2.1", "2001:db8::1"}, ""},
+	} {
+		if got := listenerFamily(Node{Addresses: tc.addresses, ReportedAddresses: []string{"192.0.2.1", "2001:db8::1"}}); got != tc.expected {
+			t.Fatalf("selected %v: got %q want %q", tc.addresses, got, tc.expected)
+		}
+	}
+}

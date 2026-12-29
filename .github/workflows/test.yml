@@ -8,7 +8,7 @@ jobs:
   tests:
     runs-on: ubuntu-22.04
     needs:
-      [check-msrv, test-msrv, test-stable, clippy, check-unused, test-netsim, test-benchmark-profile]
+      [check-msrv, test-msrv, test-stable, clippy, check-unused, test-netsim, test-benchmark-profile, test-webui]
     steps:
       - name: Done
         run: exit 0
@@ -81,3 +81,24 @@ jobs:
           python-version: "3.11"
       - name: Check benchmark profiles and regression comparability
         run: python -m unittest discover -s tools/benchmark -v
+
+  test-webui:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: examples/tunnel/webui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: examples/tunnel/webui/go.mod
+          cache-dependency-path: examples/tunnel/webui/go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: examples/tunnel/webui/web/package-lock.json
+      - name: Build embedded UI
+        run: cd web && npm ci && npm run build
+      - name: Verify and compile controller
+        run: go test ./... && go vet ./... && go build -trimpath -o apeiron-webui .

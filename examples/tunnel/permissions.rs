@@ -15,11 +15,14 @@ pub struct ClientSpec {
     pub fingerprint: Option<tls_config::Fingerprint>,
     #[serde(default)]
     pub services: BTreeSet<String>,
+    #[serde(default)]
+    pub ports: BTreeSet<u16>,
 }
 
 struct Client {
     name: Arc<str>,
     services: Arc<BTreeSet<String>>,
+    ports: Arc<BTreeSet<u16>>,
 }
 
 #[derive(Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -49,7 +52,7 @@ impl ClientPermissions {
                 (true,_,_)=>return Err(format!("clients.{name}: raw public key mode requires fingerprint, not cert").into()),
                 (false,_,_)=>return Err(format!("clients.{name}: explicit X.509 mode requires cert, not fingerprint").into()),
             };
-            if clients.insert(id,Client{name:Arc::from(name.as_str()),services:Arc::new(spec.services)}).is_some(){
+            if clients.insert(id,Client{name:Arc::from(name.as_str()),services:Arc::new(spec.services),ports:Arc::new(spec.ports)}).is_some(){
                 return Err(format!("clients.{name}: duplicate identity; assign a key to only one client").into());
             }
         }
@@ -76,7 +79,7 @@ pub fn authorize(permissions: Option<&ClientPermissions>, certificates: Option<&
         Some(permissions) => {
             let client = permissions.identify(certificates)?;
             eprintln!("authenticated qtcp client [{}]", client.name);
-            routing.restrict(client.services.clone(), client.name.clone())
+            routing.restrict(client.services.clone(), client.name.clone(), client.ports.clone())
         }
     }
 }
@@ -90,7 +93,7 @@ mod tests {
         let a=CertificateDer::from(vec![1,2,3]);
         let b=CertificateDer::from(vec![4,5,6]);
         let fp=tls_config::Fingerprint::from_spki(a.as_ref());
-        let spec=||ClientSpec{cert:None,fingerprint:Some(fp),services:BTreeSet::from(["web".into()])};
+        let spec=||ClientSpec{cert:None,fingerprint:Some(fp),services:BTreeSet::from(["web".into()]),ports:BTreeSet::new()};
         let acl=ClientPermissions::load(Path::new("."),BTreeMap::from([("alice".into(),spec())]),true).unwrap();
         assert_eq!(acl.fingerprints(),Some(BTreeSet::from([fp])));
         assert_eq!(acl.identify(Some(&[a])).unwrap().name.as_ref(),"alice");
@@ -105,10 +108,10 @@ mod tests {
     fn exact_leaf_identity_and_deny_by_default() {
         let web = Egress::Fixed("127.0.0.1:80".parse().unwrap());
         let ssh = Egress::Fixed("127.0.0.1:22".parse().unwrap());
-        let routing = Routing::Named(Arc::new(NamedRoutes { services: BTreeMap::from([("web".into(), web), ("ssh".into(), ssh)]), forwards: BTreeMap::from([("b".into(), BTreeMap::from([("web".into(), Egress::Reverse(Arc::new(Broker::default())))]))]) }));
+        let routing = Routing::Named(Arc::new(NamedRoutes { transparent:false, services: BTreeMap::from([("web".into(), web), ("ssh".into(), ssh)]), forwards: BTreeMap::from([("b".into(), BTreeMap::from([("web".into(), Egress::Reverse(Arc::new(Broker::default())))]))]) }));
         let acl = ClientPermissions{raw:false,clients:Arc::new(BTreeMap::from([
-            (Identity::Certificate(vec![1]), Client { name: "a".into(), services: Arc::new(BTreeSet::from(["web".into()])) }),
-            (Identity::Certificate(vec![2]), Client { name: "b".into(), services: Arc::new(BTreeSet::from(["ssh".into()])) }),
+            (Identity::Certificate(vec![1]), Client { name: "a".into(), services: Arc::new(BTreeSet::from(["web".into()])),ports:Arc::new(BTreeSet::new()) }),
+            (Identity::Certificate(vec![2]), Client { name: "b".into(), services: Arc::new(BTreeSet::from(["ssh".into()])),ports:Arc::new(BTreeSet::new()) }),
         ]))};
         let a = [CertificateDer::from(vec![1]), CertificateDer::from(vec![2])];
         let b = [CertificateDer::from(vec![2])];

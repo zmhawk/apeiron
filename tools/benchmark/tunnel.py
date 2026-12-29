@@ -96,14 +96,14 @@ def quantile(sorted_values, p):
     return sorted_values[max(0, math.ceil(p * len(sorted_values)) - 1)]
 
 
-def receive(size, tx, rx):
+def receive(size, tx, rx, address=("127.0.0.1",10821)):
     blocks = fixture()
     buf = bytearray(CHUNK)
     view = memoryview(buf)
     gaps = []
     start = steady = last = None
     begin = snap(0, tx, rx)
-    with socket.create_connection(("127.0.0.1", 10821), timeout=120) as connection:
+    with socket.create_connection(address, timeout=120) as connection:
         connection.sendall(b"\x01")
         for i in range(size // CHUNK):
             recv_exact(connection, view)
@@ -638,6 +638,26 @@ peer = "benchmark"
 service = "payload"
 listen = "127.0.0.1:10821"
 '''
+    if getattr(args,"transparent",False):
+        server=common + f"""
+[listen]
+protocol = "h2"
+port = 41000
+interface = "eth0"
+transparent = true
+[clients.benchmark]
+fingerprint = "{client_fp}"
+ports = [18080]
+"""
+        client=common + f"""
+[peers.benchmark]
+protocol = "h2"
+peer = "192.0.2.2"
+port = 41000
+virtual_ip = "10.250.0.2"
+[peers.benchmark.tls]
+server_fingerprint = "{server_fp}"
+"""
     (work / "server" / "qtcp.toml").write_text(server)
     (work / "client" / "qtcp.toml").write_text(client)
     for side in ("server", "client"):
@@ -759,11 +779,12 @@ def run_case(args, case, seed):
                 for _ in range(100):
                     if any(p.poll() is not None for p in procs):
                         raise RuntimeError("backend/tunnel exited before listener ready")
-                    if cmd("ip","netns","exec",L,"ss","-H","-ltn","sport = :10821",capture=True) and cmd("ip","netns","exec",R,"ss","-H","-ltn","sport = :18080",capture=True):
+                    ready=("qtcp_l4_" in cmd("ip","netns","exec",L,"nft","list","tables",capture=True)) if args.transparent else cmd("ip","netns","exec",L,"ss","-H","-ltn","sport = :10821",capture=True)
+                    if ready and cmd("ip","netns","exec",R,"ss","-H","-ltn","sport = :18080",capture=True):
                         break
                     time.sleep(.1)
                 else:raise RuntimeError("listeners did not start")
-                receiver=spawn(L,[sys.executable,HERE,"_duration_receive",blob,*timing,*(p.pid for p in tunnels)] if timed else [sys.executable,HERE,"_receive",size,*(p.pid for p in tunnels)],"result.log",base_env)
+                receiver=spawn(L,[sys.executable,HERE,"_duration_transparent_receive" if args.transparent else "_duration_receive",blob,*timing,*(p.pid for p in tunnels)] if timed else [sys.executable,HERE,"_transparent_receive" if args.transparent else "_receive",size,*(p.pid for p in tunnels)],"result.log",base_env)
             elif args.backend in ET_BACKENDS:
                 easytier_configs(work,args)
                 # Limit changes to the two isolated endpoint namespaces. The
@@ -1004,6 +1025,7 @@ def parser():
     p.add_argument("--cases",nargs="+",choices=CASES,default=list(CASES))
     p.add_argument("--seeds",nargs="+",type=int,default=[9271,9272])
     p.add_argument("--protocol",choices=("h2","tcp"),default="h2")
+    p.add_argument("--transparent",action="store_true",help="use virtual-IP transparent ingress instead of a named H2 forward")
     p.add_argument("--native-gso",action="store_true",help="explicit experimental profile, not production defaults")
     p.add_argument("--topology",choices=("two-veth","three-veth"),default="two-veth",
                    help="wire-packet impairment after software segmentation; three-veth diagnostic")
@@ -1053,6 +1075,8 @@ def main():
         available = Path("/proc/sys/net/ipv4/tcp_available_congestion_control").read_text().split()
         if cc not in available:
             raise RuntimeError(f"{cc} is not loaded; this benchmark never loads host kernel modules")
+    if args.transparent and (args.backend!="tunnel" or args.protocol!="h2" or args.native_gso):
+        raise ValueError("transparent comparison requires default H2 tunnel")
     if args.native_gso and args.topology!="three-veth":
         raise ValueError("Native GSO experiment requires --topology three-veth")
     if args.backend not in ("tunnel","direct-qtcp") and args.native_gso:
@@ -1095,6 +1119,7 @@ def main():
                 "cases":list(args.cases),"seeds":list(args.seeds)}
     if args.topology=="two-veth":
         settings["topology"]="2-veth / sender netem / per-packet (GRO cap 64)"
+    settings["ingress"]="transparent" if args.transparent else "named-forward"
     settings.update(measurement="duration" if args.size_mib is None else "fixed-size")
     if args.size_mib is None:
         settings.update(warmup_seconds=args.warmup_seconds,measure_seconds=args.measure_seconds)
@@ -1150,6 +1175,10 @@ if __name__ == "__main__":
         receive(*map(int,sys.argv[2:]))
     elif len(sys.argv)>1 and sys.argv[1]=="_duration_serve":
         duration_listener(sys.argv[2])
+    elif len(sys.argv)>1 and sys.argv[1]=="_transparent_receive":
+        receive(*map(int,sys.argv[2:]),address=("10.250.0.2",18080))
+    elif len(sys.argv)>1 and sys.argv[1]=="_duration_transparent_receive":
+        duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]),address_override=("10.250.0.2",18080))
     elif len(sys.argv)>1 and sys.argv[1]=="_duration_receive":
         duration_client(sys.argv[2],float(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5]),int(sys.argv[6]))
     elif len(sys.argv)>1 and sys.argv[1]=="_et_duration_serve":

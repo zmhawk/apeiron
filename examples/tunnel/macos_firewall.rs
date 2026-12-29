@@ -10,7 +10,7 @@ pub struct Firewall {
     _lock: File,
     _port: Option<OwnedFd>,
 }
-fn pf(args:&[&str], input:Option<&str>)->io::Result<String>{
+pub(super) fn pf(args:&[&str], input:Option<&str>)->io::Result<String>{
     let mut c=Command::new("/sbin/pfctl");
     c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some(){c.stdin(Stdio::piped());}
@@ -28,7 +28,7 @@ fn pf(args:&[&str], input:Option<&str>)->io::Result<String>{
 fn linked_anchor(rules:&str)->bool{
     rules.lines().any(|l|l.trim_start().starts_with("anchor \"com.apple/*\""))
 }
-fn enable_token(out:&str)->Option<u64>{
+pub(super) fn enable_token(out:&str)->Option<u64>{
     out.lines().find_map(|l|{
         let (label,value)=l.split_once(':')?;
         (label.trim()=="Token").then(||value.trim().parse::<u64>().ok()).flatten()
@@ -73,15 +73,18 @@ fn reserve(local:IpAddr,port:u16)->io::Result<OwnedFd>{
     Ok(fd)
 }
 fn tuple_lock(config:&Settings)->io::Result<File>{
+    let name=match config.mode{
+        Mode::Accept=>format!("accept-{}-{}",config.local_ip,config.wire_port),
+        Mode::Dial=>format!("dial-{}-{}-{}",config.local_ip,config.peer_ip.unwrap(),config.wire_port),
+    };
+    owned_lock(&name)
+}
+pub(super) fn owned_lock(name:&str)->io::Result<File>{
     let dir=Path::new("/var/run/qtcp");
     let mut db=fs::DirBuilder::new();db.mode(0o700);
     if let Err(e)=db.create(dir){if e.kind()!=io::ErrorKind::AlreadyExists{return Err(e);}}
     let md=fs::symlink_metadata(dir)?;
     if !md.is_dir()||md.uid()!=0||md.mode()&0o077!=0{return Err(io::Error::other("unsafe qtcp lock directory"));}
-    let name=match config.mode{
-        Mode::Accept=>format!("accept-{}-{}",config.local_ip,config.wire_port),
-        Mode::Dial=>format!("dial-{}-{}-{}",config.local_ip,config.peer_ip.unwrap(),config.wire_port),
-    };
     let lock=OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
         .open(dir.join(name))?;
     let md=lock.metadata()?;

@@ -50,6 +50,21 @@ class BenchmarkProfileTests(unittest.TestCase):
             cfg=tomllib.loads((work/"server"/"qtcp.toml").read_text())
             self.assertIn("peer",cfg["listen"])
 
+    def test_transparent_profile_changes_only_ingress(self):
+        with tempfile.TemporaryDirectory() as path:
+            work=Path(path)
+            for side in ("server","client"):(work/side).mkdir()
+            args=types.SimpleNamespace(rate="auto",protocol="h2",native_gso=False,transparent=True)
+            configs(work,args,"a"*64,"server-fp","client-fp")
+            server,client=[tomllib.loads((work/side/"qtcp.toml").read_text()) for side in ("server","client")]
+            self.assertEqual(server["defaults"],client["defaults"])
+            self.assertEqual(server["defaults"],{"fec_key":"a"*64})
+            self.assertTrue(server["listen"]["transparent"])
+            self.assertEqual(server["clients"]["benchmark"]["ports"],[18080])
+            self.assertEqual(client["peers"]["benchmark"]["virtual_ip"],"10.250.0.2")
+            self.assertNotIn("services",server)
+            self.assertNotIn("forwards",client)
+
     def test_easytier_comparison_switches_only_outer_transport(self):
         with tempfile.TemporaryDirectory() as path:
             work=Path(path)

@@ -9,6 +9,10 @@
 
 两端必须运行兼容的 qtcp，隧道使用传统 SACK 和重传 FEC，不回退普通 TCP 客户端。FEC 默认启用，两端需配置相同的认证密钥；请同时升级两端。
 
+## 透明访问与集中管理
+
+使用节点虚拟 IP 和原始 TCP 端口访问服务，无需逐个定义本地转发。见 [透明 TCP 访问](TRANSPARENT.md) 与 [Apeiron Web UI](tunnel/webui/README.md)。
+
 ## 快速开始
 
 从 [GitHub Releases](https://github.com/zmhawk/apeiron/releases) 下载 Linux 或 macOS（amd64 / arm64）的 `qtcp_tunnel`，或自行构建：

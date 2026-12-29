@@ -1,0 +1,119 @@
+{
+  "description": "Mac native PF kernel TCP termination; baseline macos.json. Same production transport defaults, 5s warmup +12s measurement. Actual IPv4 direct upload, IPv4 300ms/1Gbps clean download, IPv6 virtual address direct upload; all exact. First v6 attempt stopped by harness address-family lookup; corrected test passed. All temporary routes and PF references restored.",
+  "trials": [
+    {
+      "label": "direct-clean-upload-1-pf",
+      "mbps": 1970.146068529936,
+      "verified_bytes": 4216848384,
+      "elapsed": 18.04573604092002,
+      "mac_cpu_seconds_per_gib": 4.995867213726222,
+      "guest_cpu_seconds_per_gib": 5.171562849682954,
+      "guest_rss_kib": 275312,
+      "p999_delivery_gap_ms": 6.500469986349344
+    },
+    {
+      "label": "direct-clean-upload-2-pf",
+      "mbps": 1954.9897150155293,
+      "verified_bytes": 4207935488,
+      "elapsed": 18.09111174987629,
+      "mac_cpu_seconds_per_gib": 4.968173436331921,
+      "guest_cpu_seconds_per_gib": 5.070241714428109,
+      "guest_rss_kib": 277400,
+      "p999_delivery_gap_ms": 8.261262002633885
+    },
+    {
+      "label": "shaped-clean-download-1-pf",
+      "mbps": 900.9156072624371,
+      "verified_bytes": 2066415616,
+      "elapsed": 21.86783383297734,
+      "mac_cpu_seconds_per_gib": 7.544818749801782,
+      "guest_cpu_seconds_per_gib": 1.9277739367606486,
+      "guest_rss_kib": 296696,
+      "p999_delivery_gap_ms": 1.8498750869184732,
+      "qdisc": [
+        {
+          "kind": "netem",
+          "handle": "812e:",
+          "root": true,
+          "refcnt": 3,
+          "options": {
+            "limit": 100000,
+            "delay": {
+              "delay": 0.15,
+              "jitter": 0,
+              "correlation": 0
+            },
+            "rate": {
+              "rate": 125000000,
+              "packetoverhead": 0,
+              "cellsize": 0,
+              "celloverhead": 0
+            },
+            "seed": 9271,
+            "ecn": false,
+            "gap": 0
+          },
+          "bytes": 2298550256,
+          "packets": 205643,
+          "drops": 0,
+          "overlimits": 0,
+          "requeues": 0,
+          "backlog": 0,
+          "qlen": 0
+        }
+      ]
+    },
+    {
+      "label": "shaped-clean-download-2-pf",
+      "mbps": 906.4476458584556,
+      "verified_bytes": 2155741184,
+      "elapsed": 20.45836800010875,
+      "mac_cpu_seconds_per_gib": 7.2670566060679755,
+      "guest_cpu_seconds_per_gib": 1.6835264789931295,
+      "guest_rss_kib": 295388,
+      "p999_delivery_gap_ms": 2.423000056296587,
+      "qdisc": [
+        {
+          "kind": "netem",
+          "handle": "812e:",
+          "root": true,
+          "refcnt": 3,
+          "options": {
+            "limit": 100000,
+            "delay": {
+              "delay": 0.15,
+              "jitter": 0,
+              "correlation": 0
+            },
+            "rate": {
+              "rate": 125000000,
+              "packetoverhead": 0,
+              "cellsize": 0,
+              "celloverhead": 0
+            },
+            "seed": 9272,
+            "ecn": false,
+            "gap": 0
+          },
+          "bytes": 4614292808,
+          "packets": 344519,
+          "drops": 0,
+          "overlimits": 0,
+          "requeues": 0,
+          "backlog": 0,
+          "qlen": 0
+        }
+      ]
+    },
+    {
+      "label": "direct-clean-upload-1-pf-v6",
+      "mbps": 2025.6797066669224,
+      "verified_bytes": 4304142336,
+      "elapsed": 17.87398891709745,
+      "mac_cpu_seconds_per_gib": 4.754842560448261,
+      "guest_cpu_seconds_per_gib": 4.989341616420001,
+      "guest_rss_kib": 276500,
+      "p999_delivery_gap_ms": 9.85205199685879
+    }
+  ]
+}
