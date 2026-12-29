@@ -140,6 +140,51 @@ impl RingBuffer<'_, u8> {
         true
     }
 
+    /// Release whole physical pages in a retired receive-ring extent.
+    ///
+    /// The caller must prove this extent has not been reused by an
+    /// out-of-order write. Geometry alone cannot establish that lifetime.
+    /// The buffer's capacity and logical coordinates remain unchanged.
+    #[cfg(all(feature = "libc", any(target_os = "linux", target_os = "macos")))]
+    #[allow(unsafe_code)]
+    pub(crate) fn discard_retired_pages(&mut self, distance: usize, count: usize) -> usize {
+        let cap = self.capacity();
+        if count == 0 || count > distance || distance > cap - self.length {
+            return 0;
+        }
+        let at = self.get_idx(cap - distance);
+        let first = count.min(cap - at);
+        let ManagedSlice::Owned(storage) = &mut self.storage else { return 0; };
+        // SAFETY: sysconf has no pointer arguments.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let Ok(page) = usize::try_from(page) else { return 0; };
+        if page == 0 { return 0; }
+        let base = storage.as_mut_ptr();
+        let address = base as usize;
+        let mut discarded = 0;
+        for (offset, bytes) in [(at, first), (0, count - first)] {
+            let start = address + offset;
+            let end = start + bytes;
+            let Some(lo) = start.checked_add(page - 1).map(|v| v / page * page) else { continue; };
+            let hi = end / page * page;
+            if lo >= hi { continue; }
+            #[cfg(target_os = "linux")]
+            let advice = libc::MADV_DONTNEED;
+            #[cfg(target_os = "macos")]
+            let advice = libc::MADV_FREE;
+            // SAFETY: both endpoints are inward-rounded, so every advised
+            // page lies entirely inside this owned, initialized byte
+            // allocation and inside the caller-proven retired extent.
+            // The exclusive borrow prevents any live Rust slice alias.
+            // A released page may read back as zero or old bytes, neither
+            // is subsequently considered valid receive/FEC data.
+            if unsafe { libc::madvise(base.add(lo - address).cast(), hi - lo, advice) } == 0 {
+                discarded += hi - lo;
+            }
+        }
+        discarded
+    }
+
     /// Expand owned byte storage without changing the logical queue or
     /// any reassembly offsets in the unallocated portion of the old ring.
     pub(crate) fn grow_owned(&mut self, capacity: usize) -> bool {
@@ -444,6 +489,57 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(all(feature = "libc", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn discard_only_consumed_pages_preserves_live_and_reassembly_bytes() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut ring = RingBuffer::new(vec![0u8;16*page]);
+        let body = vec![0xa5;10*page];
+        assert_eq!(ring.enqueue_slice(&body),10*page);
+        ring.dequeue_allocated(8*page);
+        assert_eq!(ring.write_unallocated(2*page,&vec![0x4c;page]),page);
+        assert_eq!(ring.discard_retired_pages(8*page,9*page),0);
+        assert_eq!(ring.discard_retired_pages(15*page,page),0);
+        let freed=ring.discard_retired_pages(8*page,6*page);
+        assert!(freed>=5*page && freed<=6*page);
+        let mut live=vec![0;2*page];
+        assert_eq!(ring.read_allocated(0,&mut live),2*page);
+        assert!(live.iter().all(|&v|v==0xa5));
+        assert!(ring.get_unallocated(2*page,page).iter().all(|&v|v==0x4c));
+        #[cfg(feature = "repair-fec-experiment")]
+        {
+            let mut tail=vec![0;2*page];
+            assert!(ring.copy_retired(2*page,&mut tail));
+            assert!(tail.iter().all(|&v|v==0xa5));
+        }
+    }
+
+    #[cfg(all(feature = "libc", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn discard_wrapped_history_never_touches_retained_tail_or_future_data() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut ring=RingBuffer::new(vec![0u8;16*page]);
+        assert_eq!(ring.enqueue_slice(&vec![0x11;14*page]),14*page);
+        ring.dequeue_allocated(12*page);
+        assert_eq!(ring.enqueue_slice(&vec![0x22;8*page]),8*page);
+        ring.dequeue_allocated(7*page);
+        assert_eq!(ring.write_unallocated(2*page,&vec![0x33;page]),page);
+        let freed=ring.discard_retired_pages(6*page,5*page);
+        assert!(freed>=3*page && freed<=5*page);
+        let mut live=vec![0;3*page];
+        assert_eq!(ring.read_allocated(0,&mut live),3*page);
+        assert!(live.iter().all(|&v|v==0x22));
+        assert!(ring.get_unallocated(2*page,page).iter().all(|&v|v==0x33));
+        #[cfg(feature = "repair-fec-experiment")]
+        {
+            let mut retained=vec![0;page];
+            assert!(ring.copy_retired(page,&mut retained));
+            assert!(retained.iter().all(|&v|v==0x22));
+        }
+    }
 
     #[test]
     fn resize_owned_fifo_preserves_wrapped_live_queue() {

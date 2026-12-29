@@ -1445,7 +1445,9 @@ impl Reactor {
                 for (&h, rec) in active.iter_mut() {
                     let s = sockets.get_mut::<Socket>(h);
                     if storage_read_ready { s.service_experimental_tx(); }
-                    s.service_experimental_rx(qtcp_now());
+                    let now = qtcp_now();
+                    s.service_experimental_rx(now);
+                    s.service_hosted_rx_history(now);
                     if rec.dial_reply.as_ref().is_some_and(|r|!r.is_closed())
                         && matches!(s.state(),State::Established|State::CloseWait)
                         && let Err(e)=install_tiered_tx(s,&self.notify,self.send_cache.as_ref())
@@ -1535,6 +1537,7 @@ impl Reactor {
                     for &h in shared.active.keys() {
                         let s = shared.sockets.get::<Socket>(h);
                         eprintln!("TX-MEMORY allocated={} queued={} unsent={}",s.hosted_tx_allocated_bytes(),s.send_queue(),s.unsent_bytes());
+                        eprintln!("RX-MEMORY discarded={}",s.hosted_rx_discarded_bytes());
                         eprintln!("PACE-STATS state={:?} gates={:?} wire={:?} clock={:?} idle_by_gate={:?} rto_idle_us={} rtos={} brutal={:?}",
                             s.state(), s.lab_tx_gate(qtcp_now()), s.lab_pacing_counts(),
                             s.lab_pacing_clock_ledger(), s.lab_pacing_idle_reasons(), s.lab_pacing_rto_idle_us(), s.lab_preserved_rtos(), s.lab_brutal_snap());

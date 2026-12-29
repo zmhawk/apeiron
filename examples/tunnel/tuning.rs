@@ -336,6 +336,10 @@ impl Tuning {
         if self.experimental_traditional_sack {
             assert!(s.enable_hosted_elastic_tx());
         }
+        #[cfg(all(feature = "repair-fec-experiment", feature = "libc", any(target_os = "linux", target_os = "macos")))]
+        if production_fec {
+            assert!(s.enable_hosted_rx_history_reclaim());
+        }
         s.set_nagle_enabled(false);
         s.set_timeout((self.timeout_secs != 0).then(|| Duration::from_secs(self.timeout_secs)));
         s

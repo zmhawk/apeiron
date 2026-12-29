@@ -1171,10 +1171,67 @@ enum FecSourceMiss { Invalid, Gap, Nonresident }
 /// receive write, even if admission is rejected. Never move floor backward.
 #[cfg(feature = "repair-fec-experiment")]
 #[derive(Debug)]
-struct FecRamHistory { read: u64, floor: u64, valid: bool, hits: u64 }
+struct FecRamHistory {
+    read: u64, floor: u64, valid: bool, hits: u64,
+    #[cfg(all(feature = "libc", any(target_os = "linux", target_os = "macos")))]
+    reclaim: Option<HostedHistoryReclaim>,
+}
+
+/// Coarse read observations are deliberately conservative: all bytes at
+/// an observed coordinate were consumed no later than that observation.
+#[cfg(all(feature = "repair-fec-experiment", feature = "libc", any(target_os = "linux", target_os = "macos")))]
+#[derive(Debug, Default)]
+struct HostedHistoryReclaim {
+    last_sample: Option<u64>,
+    samples: alloc::collections::VecDeque<(u64, u64)>,
+    discarded: u64,
+}
+#[cfg(all(feature = "repair-fec-experiment", feature = "libc", any(target_os = "linux", target_os = "macos")))]
+impl HostedHistoryReclaim {
+    fn cutoff(&mut self, now: u64, read: u64, floor: u64, hold: u64) -> Option<u64> {
+        if let Some(last) = self.last_sample {
+            if now < last {
+                self.samples.clear();
+            } else if now - last < 50_000 {
+                return None;
+            }
+        }
+        self.last_sample = Some(now);
+        if read > floor && self.samples.back().is_none_or(|&(_, old)| old < read) {
+            self.samples.push_back((now, read));
+        }
+        let mut cutoff = floor;
+        while let Some(&(at, offset)) = self.samples.front() {
+            if offset <= cutoff {
+                self.samples.pop_front();
+            } else if now.saturating_sub(at) >= hold {
+                cutoff = offset.min(read);
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        // Dropping an observation without reclaiming the data is safe.
+        // Very long RTTs must not create unbounded metadata.
+        while self.samples.len() > 256 { self.samples.pop_front(); }
+        (cutoff > floor).then_some(cutoff)
+    }
+}
 #[cfg(feature = "repair-fec-experiment")]
 impl FecRamHistory {
-    fn new() -> Self { Self {read:0,floor:0,valid:true,hits:0} }
+    fn new() -> Self {
+        Self { read:0, floor:0, valid:true, hits:0,
+            #[cfg(all(feature = "libc", any(target_os = "linux", target_os = "macos")))]
+            reclaim: None,
+        }
+    }
+    fn reset(&mut self) {
+        #[cfg(all(feature = "libc", any(target_os = "linux", target_os = "macos")))]
+        let enabled = self.reclaim.is_some();
+        *self = Self::new();
+        #[cfg(all(feature = "libc", any(target_os = "linux", target_os = "macos")))]
+        if enabled { self.reclaim = Some(HostedHistoryReclaim::default()); }
+    }
     fn consume(&mut self, n: usize) {
         if let Some(read) = self.read.checked_add(n as u64) { self.read=read; }
         else { self.valid=false; }
@@ -1969,7 +2026,7 @@ impl<'a> Socket<'a> {
         }
         self.rx_buffer.clear();
         #[cfg(feature = "repair-fec-experiment")]
-        if let Some(h)=self.fec_ram_history.as_mut(){ *h=FecRamHistory::new(); }
+        if let Some(h)=self.fec_ram_history.as_mut(){ h.reset(); }
         self.rx_lifetime = rx_lifecycle::new();
         self.local_rx_last_seq = None;
         self.local_rx_last_ack = None;
@@ -2636,6 +2693,55 @@ impl<'a> Socket<'a> {
             if q.failed(){self.abort();}
         }
     }
+    /// Enable physical receive-history reclamation for ordinary hosted
+    /// memory sockets. No TCP credit is removed; FEC simply cannot use
+    /// expired consumed source bytes any more.
+    #[cfg(all(feature = "repair-fec-experiment", feature = "libc", any(target_os = "linux", target_os = "macos")))]
+    pub fn enable_hosted_rx_history_reclaim(&mut self) -> bool {
+        if self.state != State::Closed { return false; }
+        let Some(h) = self.fec_ram_history.as_mut() else { return false; };
+        h.reclaim = Some(HostedHistoryReclaim::default());
+        true
+    }
+
+    /// Called at a hosted reactor boundary (outside per-packet admission).
+    #[cfg(feature = "std")]
+    pub fn service_hosted_rx_history(&mut self, now: Instant) {
+        #[cfg(all(feature = "repair-fec-experiment", feature = "libc", any(target_os = "linux", target_os = "macos")))]
+        {
+            if self.experimental_tiered_rx.is_some() { return; }
+            let Some(h) = self.fec_ram_history.as_mut() else { return; };
+            if !h.valid { return; }
+            let Some(reclaim) = h.reclaim.as_mut() else { return; };
+            // Several RTTs preserve delayed repair cohorts and ACK return
+            // time. An unmeasured path keeps a generous two-second history.
+            let hold = if self.rtte.have_measurement {
+                (u64::from(self.rtte.srtt) * 3_000 + 50_000).max(500_000)
+            } else { 2_000_000 };
+            // Both the live contiguous extent and the furthest possible
+            // reassembly write must be excluded from the reclaimed region.
+            let floor = h.floor.max(h.read.saturating_sub(self.rx_buffer.window() as u64));
+            let Some(cutoff) = reclaim.cutoff(now.total_micros().max(0) as u64, h.read, floor, hold) else { return; };
+            let distance = (h.read - floor) as usize;
+            let count = (cutoff - floor) as usize;
+            // Invalidate the FEC history before advising physical pages.
+            h.floor = cutoff;
+            let discarded = self.rx_buffer.discard_retired_pages(distance, count);
+            reclaim.discarded = reclaim.discarded.saturating_add(discarded as u64);
+        }
+        #[cfg(not(all(feature = "repair-fec-experiment", feature = "libc", any(target_os = "linux", target_os = "macos"))))]
+        let _ = now;
+    }
+
+    #[cfg(feature = "std")]
+    pub fn hosted_rx_discarded_bytes(&self) -> u64 {
+        #[cfg(all(feature = "repair-fec-experiment", feature = "libc", any(target_os = "linux", target_os = "macos")))]
+        if let Some(reclaim) = self.fec_ram_history.as_ref().and_then(|h| h.reclaim.as_ref()) {
+            return reclaim.discarded;
+        }
+        0
+    }
+
     /// Drain storage completions outside the packet dispatch loop as well.
     /// This preserves the same socket accounting and failure semantics.
     #[cfg(feature = "std")]
@@ -8773,6 +8879,24 @@ mod test {
         assert_eq!(s.rx_buffer.get_unallocated(2,3),b"ooo");
         assert_eq!(s.tx_buffer.get_allocated(0,9),b"tls reply");
         assert!(s.promote_hosted());
+    }
+
+    #[cfg(all(feature = "repair-fec-experiment", feature = "libc", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn hosted_history_reclaim_waits_for_full_retention_age() {
+        let mut r=HostedHistoryReclaim::default();
+        assert_eq!(r.cutoff(0,100,0,500_000),None);
+        assert_eq!(r.cutoff(20_000,200,0,500_000),None);
+        assert_eq!(r.cutoff(100_000,400,0,500_000),None);
+        assert_eq!(r.cutoff(499_999,500,0,500_000),None);
+        assert_eq!(r.cutoff(550_000,600,0,500_000),Some(100));
+        // The prior write frontier already invalidated the first 300
+        // bytes; reclaim must never revisit those physical positions.
+        assert_eq!(r.cutoff(650_000,700,300,500_000),Some(400));
+        assert_eq!(r.cutoff(700_000,750,400,500_000),None);
+        // Increasing RTT extends the age requirement for remaining data.
+        assert_eq!(r.cutoff(1_100_000,800,400,1_000_000),None);
+        assert_eq!(r.cutoff(1_700_000,800,400,1_000_000),Some(750));
     }
 
     #[cfg(feature = "std")]
