@@ -2,12 +2,16 @@
 
 **一个用 Rust 编写的高性能用户态 TCP 协议栈，面向双端受控的隧道、组网与端口转发，尤其适合高 RTT、丢包和带宽波动明显的链路，追求高吞吐、低延迟。**
 
-基于 [smoltcp](https://github.com/smoltcp-rs/smoltcp)，目标是提高有效吞吐，减少有序交付的长停顿。
+基于 [smoltcp](https://github.com/smoltcp-rs/smoltcp)。
 
 ## 核心设计
 
-- **Smart Brutal：** 参考 [TCP Brutal](https://github.com/HyNetworks/tcp-brutal)，默认通过 ACK/SACK 探测有效吞吐，也支持固定有效实收速率。两种模式均根据实际发送成本换算 IP 层发包预算，涵盖新数据、重传、冗余和协议头。
-- **重传 FEC：** 仅保护正常重传数据，争取在第一次重传补齐缺口。
+- **Smart Brutal：** 丢包并不等于拥塞。Apeiron 在 [TCP Brutal](https://github.com/HyNetworks/tcp-brutal) 的基础上引入自动探速，根据实际交付速率估算可用带宽，动态补偿丢包与冗余开销，并分时段记录历史带宽峰值，作为后续探速的先验估计，缩短冷启动时间，适应不同时段的带宽变化。
+- **重传 FEC**
+
+  在高 RTT、高丢包率的链路上，少量连续丢包即可造成严重的队首阻塞。例如，在独立随机丢包率为 10% 的链路上，一个数据段首次发送及连续三次重传均失败的概率为万分之一。在 200 Mbps 的持续传输中，这种小概率事件平均不到一秒就会发生一次，而一个未恢复的数据段就可能阻塞整条连接数秒。
+
+  相比对全量数据实施 FEC，Apeiron 仅对重传数据施加 FEC，根据估计丢包率计算冗余量，默认以 99.99% 的单次重传恢复成功率为目标，以较低的冗余开销降低尾延迟。
 
 ## 项目背景
 
@@ -23,21 +27,21 @@ Homelab玩家，多台 vps 瞎折腾。tailscale有时会因为UDP限流而不�
 
 ## 兼容性
 
-当前 TCP 数据面仅支持 **Apeiron ↔ Apeiron** 双端受控连接，不兼容标准 TCP 对端。纯 Rust 标准 TCP 兼容性研究见[实验分支](https://github.com/zmhawk/apeiron/tree/experiments/rust-tcp-compat)。
+通信双方均须使用 Apeiron，不兼容标准 TCP 对端。纯 Rust 标准 TCP 兼容性研究见[实验分支](https://github.com/zmhawk/apeiron/tree/experiments/rust-tcp-compat)。
 
 ## 性能测试
 
-Apeiron 使用生产默认调优，对照采用相同缓冲区容量。每个工况两轮，取实收吞吐均值，数据逐字节校验。[测试方法](tools/benchmark/README.md)。
+Apeiron 使用默认配置，对照组采用相同大小的收发缓冲区。每种链路条件测试两轮，取实收吞吐平均值，数据逐字节校验。[测试方法](tools/benchmark/README.md)。
 
 ### 裸协议固定速率：Apeiron 与 TCP Brutal
 
-双方有效实收目标均为 1,000 Mbps。2 Gbps 正向瓶颈，300 ms RTT，MTU 1500；2 vCPU i3-8100，同样的发送 128 MiB / 接收 256 MiB 名义缓冲区。10 秒预热 + 30 秒测量。
+双方目标实收速率均为 1,000 Mbps。链路带宽上限 2 Gbps，300 ms RTT，MTU 1500；2 vCPU i3-8100，同样的发送 128 MiB / 接收 256 MiB 名义缓冲区。10 秒预热 + 30 秒测量。
 
 ![固定速率实收吞吐对照](docs/benchmarks/fec-send-cohort/fixed-rate-goodput.svg)
 
 | 链路条件                       | Apeiron (Mbps) | TCP Brutal (Mbps) |
 | ------------------------------ | ----------: | ----------------: |
-| 无损伤                         |       994.9 |             985.4 |
+| 无丢包、无抖动、无乱序                         |       994.9 |             985.4 |
 | 10% 丢包                       |       969.1 |             801.6 |
 | 10% 丢包 + 5 ms 抖动 + 1% 乱序 |       758.9 |             379.3 |
 
@@ -45,13 +49,13 @@ Apeiron 使用生产默认调优，对照采用相同缓冲区容量。每个工
 
 ### 裸协议与 TCP/H2 隧道自动探速：Apeiron 与 Linux BBR
 
-1 Gbps 正向瓶颈，300 ms RTT，MTU 1500；2 vCPU i3-8100，发送 128 MiB / 接收 256 MiB 名义缓冲区一致。Apeiron 使用默认自动探速，TCP/H2 隧道启用 TLS 1.3 双向认证；60 秒预热 + 60 秒测量。
+链路带宽上限 1 Gbps，300 ms RTT，MTU 1500；2 vCPU i3-8100，发送 128 MiB / 接收 256 MiB 名义缓冲区一致。Apeiron 使用默认自动探速，TCP/H2 隧道启用 TLS 1.3 双向认证；60 秒预热 + 60 秒测量。
 
 ![分层自动探速实收吞吐对照](docs/benchmarks/layered-auto/auto-rate-goodput.svg)
 
 | 链路条件                       | 裸 Linux BBR (Mbps) | 裸 Apeiron (Mbps) | TCP+TLS (Mbps) | H2+mTLS (Mbps) |
 | ------------------------------ | ------------------: | -------------: | -------------: | -------------: |
-| 无损伤                         |               884.3 |          961.8 |          960.1 |          960.3 |
+| 无丢包、无抖动、无乱序                         |               884.3 |          961.8 |          960.1 |          960.3 |
 | 10% 丢包                       |               653.0 |          799.2 |          704.4 |          684.0 |
 | 10% 丢包 + 5 ms 抖动 + 1% 乱序 |               318.9 |          596.6 |          555.2 |          532.8 |
 
@@ -66,6 +70,6 @@ Apeiron 使用生产默认调优，对照采用相同缓冲区容量。每个工
 
 ## 形式化验证
 
-使用 Verus 验证关键数据面算法在生产 Rust 代码中的性质。见 [验证范围与复现方式](verification/README.md)。
+使用 Verus 对关键协议算法进行形式化验证。见 [验证范围与复现方式](verification/README.md)。
 
 [原始 smoltcp README](README.smoltcp.md) · [0BSD 许可证](LICENSE-0BSD.txt)
