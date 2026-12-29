@@ -19,6 +19,9 @@ pub struct ClientSpec {
     pub ports: BTreeSet<u16>,
     #[serde(default)]
     pub udp_ports: BTreeSet<u16>,
+    pub reverse_ip: Option<std::net::IpAddr>,
+    #[serde(default)]
+    pub reverse_ports: BTreeSet<u16>,
 }
 
 struct Client {
@@ -96,7 +99,7 @@ mod tests {
         let a=CertificateDer::from(vec![1,2,3]);
         let b=CertificateDer::from(vec![4,5,6]);
         let fp=tls_config::Fingerprint::from_spki(a.as_ref());
-        let spec=||ClientSpec{cert:None,fingerprint:Some(fp),services:BTreeSet::from(["web".into()]),ports:BTreeSet::new(),udp_ports:BTreeSet::new()};
+        let spec=||ClientSpec{cert:None,fingerprint:Some(fp),services:BTreeSet::from(["web".into()]),ports:BTreeSet::new(),udp_ports:BTreeSet::new(),reverse_ip:None,reverse_ports:BTreeSet::new()};
         let acl=ClientPermissions::load(Path::new("."),BTreeMap::from([("alice".into(),spec())]),true).unwrap();
         assert_eq!(acl.fingerprints(),Some(BTreeSet::from([fp])));
         assert_eq!(acl.identify(Some(&[a])).unwrap().name.as_ref(),"alice");

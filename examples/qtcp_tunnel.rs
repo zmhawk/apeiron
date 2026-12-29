@@ -313,10 +313,10 @@ mod linux {
     }
 
     async fn reverse_dial(name: &str, target: SocketAddr, dialer: Dialer, tls: TlsConfig,
-        tuning: Tuning, session: Option<Arc<H2Session>>, activated: oneshot::Sender<()>) -> Result<(), Error> {
+        tuning: Tuning, session: Option<Arc<H2Session>>, activated: oneshot::Sender<()>, transparent: bool) -> Result<(), Error> {
         if let Some(session) = session {
             let (reply, send) = session.open(None, Some(name), true).await?;
-            return http2::reverse(target, reply, send, activated).await;
+            return http2::reverse(target, reply, send, activated, transparent).await;
         }
         let wire = timeout(SETUP, dialer.connect(tuning)).await??;
         wire.keep_alive(heartbeat_secs(tuning))?;
@@ -332,14 +332,14 @@ mod linux {
     }
 
     async fn maintain_reverse(name: String, target: SocketAddr, dialer: Dialer, tls: TlsConfig,
-        tuning: Tuning, session: Option<Arc<H2Session>>, slots: Arc<Semaphore>) -> Result<(), Error> {
+        tuning: Tuning, session: Option<Arc<H2Session>>, slots: Arc<Semaphore>, transparent: bool) -> Result<(), Error> {
         loop {
             let permit = if session.is_none() { Some(slots.clone().acquire_owned().await?) } else { None };
             let (activated, wait) = oneshot::channel();
             let (name, dialer, tls, session) = (name.clone(), dialer.clone(), tls.clone(), session.clone());
             let mut task = tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(e) = reverse_dial(&name, target, dialer, tls, tuning, session, activated).await {
+                if let Err(e) = reverse_dial(&name, target, dialer, tls, tuning, session, activated, transparent).await {
                     eprintln!("reverse service [{name}]: {e}");
                 }
             });
@@ -464,7 +464,7 @@ mod linux {
         let mut listeners = Vec::new();
         let mut reverse_listeners = BTreeMap::new();
         if config.mode == Mode::Dial {
-            if config.services.is_empty() && config.forwards.is_empty() && config.virtual_ip.is_none() {
+            if config.services.is_empty() && config.forwards.is_empty() && config.virtual_ip.is_none() && config.reverse_ports.is_empty() {
                 let addr = config.listen.ok_or("missing local listener")?;
                 listeners.push((None, None, TcpListener::bind(addr).await?, config.dynamic, config.socks_auth.clone(), config.tuning));
             } else {
@@ -544,13 +544,19 @@ mod linux {
                     Ok(())
                 });
             }
+            for &port in &config.reverse_ports {
+                let session=get_session(config.tuning).ok_or("reverse transparent requires H2")?;
+                tasks.spawn(maintain_reverse(services::reverse_port_name(port),
+                    SocketAddr::from(([127,0,0,1],port)),dialer.clone(),config.tls.clone(),
+                    config.tuning,Some(session),slots.clone(),true));
+            }
             for (name, service) in &config.services {
                 let target = service.target.ok_or("missing reverse target")?;
                 let tuning = config.service_tuning[name];
                 let session = get_session(tuning);
                 for _ in 0..service.reverse_pool.unwrap_or(1) {
                     tasks.spawn(maintain_reverse(name.clone(), target, dialer.clone(), config.tls.clone(),
-                        tuning, session.clone(), slots.clone()));
+                        tuning, session.clone(), slots.clone(), false));
                 }
             }
             if let Some(result) = tasks.join_next().await { result??; }
@@ -574,6 +580,30 @@ mod linux {
                     let Egress::Reverse(broker) = route else { return Err("invalid reverse route".into()); };
                     eprintln!("forward [{group}/{name}] listening on {} for client {client}/{}", listener.local_addr()?, forward.service);
                     reverse_tasks.spawn(broker.clone().listen(listener));
+                }
+                for (client,(ip,ports)) in &config.reverse_ingress {
+                    let mut ingress=super::transparent::Ingress::bind(*ip,&Default::default())?;
+                    let mut brokers=BTreeMap::new();
+                    for &port in ports {
+                        let broker=Arc::new(Broker::default());
+                        forwards.entry(client.clone()).or_default().insert(services::reverse_port_name(port),Egress::Reverse(broker.clone()));
+                        brokers.insert(port,broker);
+                    }
+                    let waiting=Arc::new(Semaphore::new(128));
+                    eprintln!("transparent reverse [{group}/{client}] listening on {ip} permitted ports {ports:?}");
+                    reverse_tasks.spawn(async move {
+                        loop {
+                            let (local,target)=ingress.accept().await?;
+                            let Some(broker)=brokers.get(&target.port()).cloned() else {continue;};
+                            let Ok(permit)=waiting.clone().try_acquire_owned() else {continue;};
+                            local.set_nodelay(true)?;
+                            tokio::spawn(async move {
+                                let _permit=permit;
+                                let _=timeout(SETUP,broker.assign(local)).await;
+                            });
+                        }
+                        #[allow(unreachable_code)] Ok(())
+                    });
                 }
                 Routing::Named(Arc::new(NamedRoutes { services, forwards, transparent: config.transparent }))
             };

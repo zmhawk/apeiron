@@ -11,6 +11,7 @@ use route_policy::{Scope,Lookup};
 
 pub const HEADER: &str = "qtcp-service";
 pub const DIRECTION_HEADER: &str = "qtcp-direction";
+pub fn reverse_port_name(port:u16)->String { format!("apeiron-l4-{port}") }
 const REVERSE_MAGIC: &[u8; 5] = b"QTCR1";
 const MAGIC: &[u8; 5] = b"QTCS1";
 

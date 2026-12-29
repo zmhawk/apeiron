@@ -395,14 +395,20 @@ pub async fn forward(local: &mut TcpStream, reply: h2::client::ResponseFuture,
 }
 
 pub async fn reverse(target: std::net::SocketAddr, reply: h2::client::ResponseFuture,
-    send: SendStream<Bytes>, activated: tokio::sync::oneshot::Sender<()>) -> Result<(), Error> {
+    send: SendStream<Bytes>, activated: tokio::sync::oneshot::Sender<()>, transparent: bool) -> Result<(), Error> {
     // A standby stream has no setup deadline: the peer may be idle for hours.
     let reply = reply.await?;
     if !reply.status().is_success() {
         return Err(io::Error::other(format!("reverse CONNECT: {}", reply.status())).into());
     }
     let _ = activated.send(());
-    let mut local = timeout(SETUP, TcpStream::connect(target)).await??;
+    let connect=async {
+        if transparent {
+            let local=[std::net::SocketAddr::from(([127,0,0,1],target.port())),std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST,target.port()))];
+            TcpStream::connect(&local[..]).await
+        } else { TcpStream::connect(target).await }
+    };
+    let mut local = timeout(SETUP, connect).await??;
     local.set_nodelay(true)?;
     bridge(&mut local, reply.into_body(), send).await
 }
@@ -549,8 +555,14 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
         };
         let egress = match egress {
             Egress::Reverse(broker) if reverse && req.uri().authority().is_some_and(|a| a.as_str() == AUTHORITY) => {
+                let registration = if name.is_some_and(|n|n.starts_with("apeiron-l4-")) {
+                    broker.register_bounded(8)
+                } else { Some(broker.register()) };
+                let Some(mut registration)=registration else {
+                    reject(&mut reply,StatusCode::SERVICE_UNAVAILABLE);
+                    continue;
+                };
                 tokio::spawn(async move {
-                    let mut registration = broker.register();
                     let result: Result<(), Error> = async {
                         let assignment = tokio::select! {
                             result = &mut registration => result?,

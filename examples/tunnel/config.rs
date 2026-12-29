@@ -32,6 +32,8 @@ pub struct Settings {
     pub dynamic: bool,
     pub virtual_ip: Option<IpAddr>,
     pub udp_ports: BTreeSet<u16>,
+    pub reverse_ports: BTreeSet<u16>,
+    pub reverse_ingress: BTreeMap<String, (IpAddr, BTreeSet<u16>)>,
     pub transparent: bool,
     pub socks_auth: Option<SocksAuth>,
     pub services: BTreeMap<String, Service>,
@@ -56,6 +58,8 @@ struct FileConfig {
     virtual_ip: Option<IpAddr>,
     #[serde(default)]
     udp_ports: BTreeSet<u16>,
+    #[serde(default)]
+    reverse_ports: BTreeSet<u16>,
     #[serde(default)]
     transparent: bool,
     port: u16,
@@ -415,14 +419,20 @@ impl FileConfig {
         if self.udp_ports.contains(&0) || (!self.udp_ports.is_empty() && self.virtual_ip.is_none()) {
             return Err("peer udp_ports requires virtual_ip and nonzero ports".into());
         }
+        if self.reverse_ports.contains(&0) || (!self.reverse_ports.is_empty() && (self.mode != Mode::Dial || self.protocol != Protocol::H2)) {
+            return Err("reverse_ports requires an authenticated H2 dial peer and nonzero ports".into());
+        }
         if self.transparent && (self.mode != Mode::Accept || self.protocol != Protocol::H2 || self.clients.is_none()) {
             return Err("transparent port routing requires an H2 listener and explicit authenticated clients".into());
         }
-        if self.services.is_empty() && self.forwards.is_empty() && self.virtual_ip.is_none() && !self.transparent {
+        if self.services.is_empty() && self.forwards.is_empty() && self.virtual_ip.is_none() && self.reverse_ports.is_empty() && !self.transparent {
             return Err("define at least one [services.NAME] or [forwards.NAME]".into());
         }
         for (name, service) in &self.services {
             services::validate_name(name)?;
+            if self.reverse_ports.iter().any(|&port| *name == services::reverse_port_name(port)) {
+                return Err("named service conflicts with transparent reverse port".into());
+            }
             service.validate(self.mode, self.protocol).map_err(|e| format!("services.{name}: {e}"))?;
         }
         for (name, forward) in &self.forwards {
@@ -449,6 +459,15 @@ impl FileConfig {
                 if client.ports.contains(&0) || client.udp_ports.contains(&0) || ((!client.ports.is_empty() || !client.udp_ports.is_empty()) && !self.transparent) {
                     return Err(format!("clients.{identity} ports/udp_ports requires transparent listener and nonzero ports").into());
                 }
+                if client.reverse_ports.contains(&0) || client.reverse_ports.is_empty() != client.reverse_ip.is_none()
+                    || client.reverse_ip.is_some_and(|ip| !self.transparent || !valid_virtual_ip(ip)
+                        || self.local_ip == Some(ip) || self.peer == Some(ip)) {
+                    return Err(format!("clients.{identity}: reverse_ip requires transparent H2 and nonempty reverse_ports").into());
+                }
+                if self.forwards.values().any(|f| f.client.as_deref()==Some(identity.as_str()) &&
+                    client.reverse_ports.iter().any(|&port| f.service == services::reverse_port_name(port))) {
+                    return Err("named forward conflicts with transparent reverse port".into());
+                }
                 for service in &client.services {
                     if !self.services.contains_key(service) {
                         return Err(format!("clients.{identity}.services references unknown published service {service}").into());
@@ -461,7 +480,7 @@ impl FileConfig {
     }
 
     fn has_dynamic(&self) -> bool {
-        self.virtual_ip.is_some() || self.transparent || self.services.values().any(|service| service.dynamic) || self.forwards.values().any(|forward| forward.dynamic)
+        self.virtual_ip.is_some() || !self.reverse_ports.is_empty() || self.transparent || self.services.values().any(|service| service.dynamic) || self.forwards.values().any(|forward| forward.dynamic)
     }
 }
 
@@ -553,7 +572,7 @@ impl Settings {
         if text.trim().is_empty() { return Ok(Vec::new()); }
         let mut root: RootConfig = toml::from_str(text)?;
         if !root.services.is_empty() || !root.forwards.is_empty() || root.listen.as_ref().is_some_and(|c| c.protocol!=Protocol::H2 || !c.transparent)
-           || root.peers.values().any(|c| c.protocol!=Protocol::H2 || c.virtual_ip.is_none()) {
+           || root.peers.values().any(|c| c.protocol!=Protocol::H2 || (c.virtual_ip.is_none() && c.reverse_ports.is_empty())) {
             return Err("managed topology requires transparent H2 and port ACLs".into());
         }
         if let Some(listen)=root.listen.as_mut() { listen.tls.get_or_insert_with(TlsSpec::default).key=Some(key.to_owned()); }
@@ -584,6 +603,14 @@ impl Settings {
                 .map_err(|e| format!("{group}: {e}"))?;
             groups.push((group, settings));
         }
+        let mut ingress_ips=BTreeSet::new();
+        for (_,a) in &groups {
+            for ip in a.virtual_ip.into_iter().chain(a.reverse_ingress.values().map(|(ip,_)|*ip)) {
+                if !ingress_ips.insert(ip) || groups.iter().any(|(_,b)| b.local_ip==ip || b.peer_ip==Some(ip)) {
+                    return Err(format!("virtual ingress IP {ip} conflicts with another ingress or transport address").into());
+                }
+            }
+        }
         for (index, (name, a)) in groups.iter().enumerate() {
             for (other, b) in &groups[..index] {
                 if a.virtual_ip.is_some() && a.virtual_ip == b.virtual_ip {
@@ -607,6 +634,9 @@ impl Settings {
         let dual_stack=config.dual_stack();
         let requires_mtls = config.has_dynamic() || config.clients.is_some() || match config.mode { Mode::Dial => !config.services.is_empty(), Mode::Accept => !config.forwards.is_empty() };
         let tls_spec=config.tls.unwrap_or_default();
+        let reverse_ingress = config.clients.as_ref().into_iter().flat_map(|clients|clients.iter())
+            .filter_map(|(name,c)| c.reverse_ip.map(|ip|(name.clone(),(ip,c.reverse_ports.clone()))))
+            .collect();
         let client_permissions=config.clients.map(|clients|ClientPermissions::load(base,clients,tls_spec.raw_public_keys())).transpose()?;
         let tls=tls_spec.build(base,config.mode,config.protocol,requires_mtls,client_permissions.as_ref())?;
         let (interface, local_ip) = route_in_namespace(config.peer, config.interface.as_deref(), config.local_ip, config.transport_namespace.as_deref())?;
@@ -640,14 +670,14 @@ impl Settings {
             for effective in service_tuning.values().chain(forward_tuning.values()) {
                 if !profiles.contains(effective) { profiles.push(*effective); }
             }
-            if config.virtual_ip.is_some() && !profiles.contains(&tuning) { profiles.push(tuning); }
+            if (config.virtual_ip.is_some() || !config.reverse_ports.is_empty()) && !profiles.contains(&tuning) { profiles.push(tuning); }
             if profiles.len() > config.max_connections {
                 return Err("H2 distinct service tuning profiles exceed max_connections".into());
             }
         }
         Ok(Self {
             protocol: config.protocol, mode: config.mode, interface, transport_namespace: config.transport_namespace, local_ip, dual_stack, peer_ip: config.peer,
-            wire_port: config.port, listen: None, target: None, dynamic: false, virtual_ip: config.virtual_ip, udp_ports: config.udp_ports, transparent: config.transparent,
+            wire_port: config.port, listen: None, target: None, dynamic: false, virtual_ip: config.virtual_ip, udp_ports: config.udp_ports, reverse_ports: config.reverse_ports, reverse_ingress, transparent: config.transparent,
             socks_auth: None, services: config.services, forwards: config.forwards, tls, client_permissions, manage_firewall: config.manage_firewall,
             max_connections: config.max_connections, tuning, send_cache, service_tuning, forward_tuning,
         })
@@ -673,7 +703,7 @@ impl Settings {
             protocol, mode, interface: interface.clone(), transport_namespace: None, local_ip: local_ip.parse()?, dual_stack:false,
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
-            dynamic: false, virtual_ip: None, udp_ports: BTreeSet::new(), transparent: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
+            dynamic: false, virtual_ip: None, udp_ports: BTreeSet::new(), reverse_ports: BTreeSet::new(), reverse_ingress: BTreeMap::new(), transparent: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
             max_connections: default_connections(), tuning: Tuning { fixed_bps, fec_enabled: false, ..Tuning::default() }, send_cache: None, service_tuning: BTreeMap::new(), forward_tuning: BTreeMap::new(),
         })
     }

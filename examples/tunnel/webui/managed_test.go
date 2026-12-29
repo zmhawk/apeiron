@@ -120,6 +120,33 @@ func TestManagedPull(t *testing.T) {
 	if aconf.Config != pull(actors[0]).Config {
 		t.Fatal("unstable config")
 	}
+	// A has no public listener. B->A can use the reverse direction on A's
+	// existing authenticated outbound H2 connection to B.
+	var nodes []Node
+	json.Unmarshal(call("GET", "/api/nodes", nil, 200, true).Body.Bytes(), &nodes)
+	aNode := nodes[0]
+	aNode.Addresses = []string{}
+	aNode.ListenPort = 0
+	call("PUT", "/api/nodes/1", aNode, 200, true)
+	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{2}, TargetNodeIDs: []int64{1}, Ports: []int{80}, UDPPorts: []int{53}}, 201, true)
+	reverseA, reverseB := pull(actors[0]), pull(actors[1])
+	if strings.Contains(reverseA.Config, "[listen]") || strings.Count(reverseA.Config, "[peers.node_2]") != 1 ||
+		!strings.Contains(reverseA.Config, "reverse_ports = [80]") || !strings.Contains(reverseA.Config, "virtual_ip = ") {
+		t.Fatal("reverse registration did not share outbound peer")
+	}
+	if !strings.Contains(reverseB.Config, "reverse_ip = \""+aNode.VirtualIP+"\"") ||
+		!strings.Contains(reverseB.Config, "reverse_ports = [80]") ||
+		!strings.Contains(reverseB.Config, "ports = [22,443,1080]") {
+		t.Fatal("listener did not create scoped reverse ingress")
+	}
+	// A->B direct grant removed, but the reverse-only dial must remain,
+	// without inventing access to B's virtual IP.
+	call("DELETE", "/api/transparent-access/1", nil, 204, true)
+	call("DELETE", "/api/transparent-access/2", nil, 204, true)
+	only := pull(actors[0])
+	if !strings.Contains(only.Config, "reverse_ports = [80]") || strings.Contains(only.Config, "virtual_ip = ") {
+		t.Fatal("reverse-only target missing or got unintended direct access")
+	}
 	call("POST", "/api/config/poll", proof(actors[0], pollDomain, []byte("{}")), 403, false)
 	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "rejected"}, 200, true)
 	if p := pullWithRevision(actors[0], aconf.Revision); p.Status != "rejected" || p.Config != "" || p.Unchanged || p.Revision == aconf.Revision {

@@ -64,7 +64,18 @@ impl Broker {
         rx
     }
 
-    async fn assign(&self, mut local: TcpStream) {
+    pub fn register_bounded(&self, limit: usize) -> Option<oneshot::Receiver<Assignment>> {
+        let (tx, rx) = oneshot::channel();
+        let mut pending=self.pending.lock().unwrap();
+        pending.retain(|tx| !tx.is_closed());
+        if pending.len()>=limit { return None; }
+        pending.push_back(tx);
+        drop(pending);
+        self.ready.notify_one();
+        Some(rx)
+    }
+
+    pub async fn assign(&self, mut local: TcpStream) {
         loop {
             let ready = self.ready.notified();
             let offer = self.pending.lock().unwrap().pop_front();

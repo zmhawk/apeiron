@@ -107,7 +107,29 @@ def main():
             ap=launch_node(a,"A","100.64.90.11")
             print("offline restart",wait_until(lambda:transfer(18080)),flush=True)
             cp=launch_controller();wait_until(lambda:admin("GET","/api/health"))
+            # A is dial-only. B has no way to dial A; reverse CONNECTs
+            # run on A's authenticated outbound session to B.
+            node_a=next(n for n in admin("GET","/api/nodes") if n["name"]=="A")
+            node_a["addresses"]=[];node_a["listen_port"]=0
+            admin("PUT",f"/api/nodes/{ids['A']}",node_a)
+            rev=admin("POST","/api/transparent-access",{"client_node_ids":[ids["B"]],"target_node_ids":[ids["A"]],"ports":[18080,18082],"udp_ports":[18090]})
+            start(a,"reverse-backend.log","python3","-u","-c",BACKEND,"A")
+            reverse_ip=node_a["virtual_ip"]
+            def reverse_transfer(port,behavior="allow"):
+                return ns(b,"python3","-c",CLIENT,reverse_ip,str(port),"A",behavior,timeout=30)
+            wait_until(lambda:"qtcp_l4_" in ns(b,"nft","list","tables"))
+            print("reverse TCP",wait_until(lambda:reverse_transfer(18080)),flush=True)
+            print("reverse IPv6 backend",reverse_transfer(18082),flush=True)
+            print(reverse_transfer(18081,"deny"),flush=True)
+            print(transfer(18080),flush=True)
+            # Removing the direct ACL must not remove a reverse-only dial.
             admin("DELETE",f"/api/transparent-access/{acl['id']}")
+            wait_until(lambda:"qtcp_l4_" not in ns(a,"nft","list","tables"))
+            print("reverse-only",wait_until(lambda:reverse_transfer(18080)),flush=True)
+            admin("DELETE",f"/api/transparent-access/{rev['id']}")
+            wait_until(lambda:"qtcp_l4_" not in ns(b,"nft","list","tables"))
+            print("reverse revocation cleaned virtual route",flush=True)
+
             wait_until(lambda:"qtcp_l4_" not in ns(a,"nft","list","tables"))
             print("ACL removal cleaned virtual route",flush=True)
             admin("PUT",f"/api/nodes/{ids['A']}/approval",{"status":"rejected"})

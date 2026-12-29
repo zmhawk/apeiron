@@ -42,7 +42,16 @@ function toggleACLNode(field,id,checked){
  if(checked&&!form.value[field].includes(id))form.value[field].push(id)
  else if(!checked)form.value[field]=form.value[field].filter(n=>n!==id)
 }
-function aclUnavailable(a){return [...a.client_node_ids,...a.target_node_ids].some(id=>!isEligible(nodes.value.find(n=>n.id===id)))||a.target_node_ids.some(id=>{const n=nodes.value.find(n=>n.id===id);return !n?.addresses.length||n?.protocol!=='h2'})}
+function canListen(n){return n?.protocol==='h2'&&n.addresses.length>0&&n.listen_port>0}
+function aclUnavailable(a){
+ for(const s of a.client_node_ids)for(const t of a.target_node_ids){
+  if(s===t)continue
+  const src=nodes.value.find(n=>n.id===s),dst=nodes.value.find(n=>n.id===t)
+  if(!isEligible(src)||!isEligible(dst)||dst.protocol!=='h2')return true
+  if(!canListen(dst)&&(!canListen(src)||a.udp_ports?.length))return true
+ }
+ return false
+}
 const formReports = computed(()=>form.value.reported_addresses||[])
 const formAddresses = computed(()=> [...new Set([...(form.value.selectedReports||[]),...(form.value.addressesText||'').split(/[\n,，\s]+/).filter(Boolean)])])
 function selectPage(p){page.value=p;search.value='';nodeFilter.value='';error.value=''}

@@ -16,7 +16,7 @@ cargo build --release --example qtcp_tunnel --features phy-linux-tcp,repair-fec
 sudo ./qtcp_tunnel --controller 'https://controller.example.com:19092#SHA512:...'
 ```
 
-节点主动注册，每 15 秒同步心跳与配置版本，配置变更时拉取并热重载。在面板选择节点通信地址、配置来源节点、目标节点及 TCP/UDP 端口 ACL。面板统一分配虚拟 IP、管理密钥与配置。
+节点主动注册，每 15 秒同步心跳与配置版本，配置变更时拉取并热重载。对于仅主动连接的节点，授权的反向 TCP 访问复用其发起的 H2 连接；UDP 访问需要目标节点可监听。在面板选择节点通信地址、配置来源节点、目标节点及 TCP/UDP 端口 ACL。面板统一分配虚拟 IP、管理密钥与配置。
 
 使用私有 CA 时附加 `--ca ca.pem`。配置变更自动同步，控制中心离线时使用已验证的本地缓存。
 

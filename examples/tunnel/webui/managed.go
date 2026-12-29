@@ -175,7 +175,7 @@ func buildManagedConfig(ctx context.Context, tx *sql.Tx, self Node) (string, err
 	grants := map[pair]map[int]bool{}
 	udpGrants := map[pair]map[int]bool{}
 	rows, e := tx.QueryContext(ctx, `SELECT s.node_id,t.node_id,a.ports,a.udp_ports FROM transparent_access a JOIN transparent_sources s ON s.access_id=a.id JOIN transparent_targets t ON t.access_id=a.id JOIN nodes ns ON ns.id=s.node_id JOIN nodes nt ON nt.id=t.node_id
- WHERE s.node_id<>t.node_id AND (s.node_id=? OR t.node_id=?) AND ns.registration='approved' AND nt.registration='approved' AND ns.fingerprint<>'' AND nt.fingerprint<>'' AND nt.protocol='h2' AND nt.listen_port>0`, self.ID, self.ID)
+ WHERE s.node_id<>t.node_id AND (s.node_id=? OR t.node_id=?) AND ns.registration='approved' AND nt.registration='approved' AND ns.fingerprint<>'' AND nt.fingerprint<>'' AND nt.protocol='h2'`, self.ID, self.ID)
 	if e != nil {
 		return "", e
 	}
@@ -223,15 +223,72 @@ func buildManagedConfig(ctx context.Context, tx *sql.Tx, self Node) (string, err
 		}
 		return keys[i].target < keys[j].target
 	})
-	var b bytes.Buffer
-	incoming := false
-	for _, k := range keys {
-		if k.target == self.ID {
-			incoming = true
-			break
+	// Choose the transport direction independently of the ACL direction.
+	// Prefer a direct dial to the target; if only the source can accept,
+	// the target registers reverse streams on its authenticated outbound H2.
+	type plan struct {
+		node                Node
+		direct              bool
+		ports, udp, reverse map[int]bool
+	}
+	clients, peers := map[int64]*plan{}, map[int64]*plan{}
+	get := func(plans map[int64]*plan, n Node) *plan {
+		if plans[n.ID] == nil {
+			plans[n.ID] = &plan{node: n, ports: map[int]bool{}, udp: map[int]bool{}, reverse: map[int]bool{}}
+		}
+		return plans[n.ID]
+	}
+	merge := func(dst, src map[int]bool) {
+		for p := range src {
+			dst[p] = true
 		}
 	}
-	if incoming {
+	canListen := func(n Node) bool { return n.Protocol == "h2" && n.ListenPort > 0 && wireAddress(n) != "" }
+	for _, k := range keys {
+		otherID := k.source
+		if k.source == self.ID {
+			otherID = k.target
+		}
+		n, err := scanNode(tx.QueryRowContext(ctx, nodeSelect+" WHERE n.id=?", otherID))
+		if err != nil {
+			return "", err
+		}
+		source, target := self, n
+		if k.target == self.ID {
+			source, target = n, self
+		}
+		if target.VirtualIP == "" {
+			continue
+		}
+		if canListen(target) {
+			if self.ID == source.ID {
+				p := get(peers, target)
+				p.direct = true
+				merge(p.udp, udpGrants[k])
+			} else {
+				p := get(clients, source)
+				merge(p.ports, grants[k])
+				merge(p.udp, udpGrants[k])
+			}
+		} else if canListen(source) && target.Protocol == "h2" && len(grants[k]) > 0 {
+			// Reverse TCP is per port. UDP still needs a direct ingress.
+			if self.ID == source.ID {
+				merge(get(clients, target).reverse, grants[k])
+			} else {
+				merge(get(peers, source).reverse, grants[k])
+			}
+		}
+	}
+	ids := func(plans map[int64]*plan) []int64 {
+		out := make([]int64, 0, len(plans))
+		for id := range plans {
+			out = append(out, id)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+		return out
+	}
+	var b bytes.Buffer
+	if len(clients) > 0 {
 		key, e := managedFEC(ctx, tx, self.ID)
 		if e != nil {
 			return "", e
@@ -241,47 +298,35 @@ func buildManagedConfig(ctx context.Context, tx *sql.Tx, self Node) (string, err
 			fmt.Fprintf(&b, "local_ip = %q\n", local)
 		}
 		fmt.Fprintf(&b, "[listen.tuning]\nfec_key = %q\n", key)
-		for _, k := range keys {
-			if k.target != self.ID {
-				continue
+		for _, id := range ids(clients) {
+			p := clients[id]
+			fmt.Fprintf(&b, "\n[clients.node_%d]\nfingerprint = %q\nports = %s\n", id, p.node.Fingerprint, sortedPorts(p.ports))
+			if len(p.udp) > 0 {
+				fmt.Fprintf(&b, "udp_ports = %s\n", sortedPorts(p.udp))
 			}
-			n, e := scanNode(tx.QueryRowContext(ctx, nodeSelect+" WHERE n.id=?", k.source))
-			if e != nil {
-				return "", e
-			}
-			ports := make([]int, 0, len(grants[k]))
-			for p := range grants[k] {
-				ports = append(ports, p)
-			}
-			sort.Ints(ports)
-			p, _ := json.Marshal(ports)
-			fmt.Fprintf(&b, "\n[clients.node_%d]\nfingerprint = %q\nports = %s\n", n.ID, n.Fingerprint, p)
-			if len(udpGrants[k]) > 0 {
-				fmt.Fprintf(&b, "udp_ports = %s\n", sortedPorts(udpGrants[k]))
+			if len(p.reverse) > 0 {
+				fmt.Fprintf(&b, "reverse_ip = %q\nreverse_ports = %s\n", p.node.VirtualIP, sortedPorts(p.reverse))
 			}
 		}
 	}
-	for _, k := range keys {
-		if k.source != self.ID {
-			continue
-		}
-		n, e := scanNode(tx.QueryRowContext(ctx, nodeSelect+" WHERE n.id=?", k.target))
+	for _, id := range ids(peers) {
+		p := peers[id]
+		n := p.node
+		key, e := managedFEC(ctx, tx, id)
 		if e != nil {
 			return "", e
 		}
-		address := wireAddress(n)
-		if address == "" || n.VirtualIP == "" {
-			continue
+		fmt.Fprintf(&b, "\n[peers.node_%d]\nprotocol = \"h2\"\npeer = %q\nport = %d\n", id, wireAddress(n), n.ListenPort)
+		if p.direct {
+			fmt.Fprintf(&b, "virtual_ip = %q\n", n.VirtualIP)
 		}
-		key, e := managedFEC(ctx, tx, n.ID)
-		if e != nil {
-			return "", e
+		if len(p.udp) > 0 {
+			fmt.Fprintf(&b, "udp_ports = %s\n", sortedPorts(p.udp))
 		}
-		fmt.Fprintf(&b, "\n[peers.node_%d]\nprotocol = \"h2\"\npeer = %q\nport = %d\nvirtual_ip = %q\n", n.ID, address, n.ListenPort, n.VirtualIP)
-		if len(udpGrants[k]) > 0 {
-			fmt.Fprintf(&b, "udp_ports = %s\n", sortedPorts(udpGrants[k]))
+		if len(p.reverse) > 0 {
+			fmt.Fprintf(&b, "reverse_ports = %s\n", sortedPorts(p.reverse))
 		}
-		fmt.Fprintf(&b, "[peers.node_%d.tls]\nserver_fingerprint = %q\n[peers.node_%d.tuning]\nfec_key = %q\n", n.ID, n.Fingerprint, n.ID, key)
+		fmt.Fprintf(&b, "[peers.node_%d.tls]\nserver_fingerprint = %q\n[peers.node_%d.tuning]\nfec_key = %q\n", id, n.Fingerprint, id, key)
 	}
 	return b.String(), nil
 }
