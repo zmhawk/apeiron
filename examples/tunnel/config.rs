@@ -31,6 +31,7 @@ pub struct Settings {
     pub target: Option<SocketAddr>,
     pub dynamic: bool,
     pub virtual_ip: Option<IpAddr>,
+    pub udp_ports: BTreeSet<u16>,
     pub transparent: bool,
     pub socks_auth: Option<SocksAuth>,
     pub services: BTreeMap<String, Service>,
@@ -53,6 +54,8 @@ struct FileConfig {
     mode: Mode,
     peer: Option<IpAddr>,
     virtual_ip: Option<IpAddr>,
+    #[serde(default)]
+    udp_ports: BTreeSet<u16>,
     #[serde(default)]
     transparent: bool,
     port: u16,
@@ -409,6 +412,9 @@ impl FileConfig {
                 return Err("virtual_ip must be a distinct private IPv4 or unique-local IPv6 address".into());
             }
         }
+        if self.udp_ports.contains(&0) || (!self.udp_ports.is_empty() && self.virtual_ip.is_none()) {
+            return Err("peer udp_ports requires virtual_ip and nonzero ports".into());
+        }
         if self.transparent && (self.mode != Mode::Accept || self.protocol != Protocol::H2 || self.clients.is_none()) {
             return Err("transparent port routing requires an H2 listener and explicit authenticated clients".into());
         }
@@ -440,8 +446,8 @@ impl FileConfig {
             if self.mode != Mode::Accept { return Err("clients is accept-only".into()); }
             for (identity, client) in clients {
                 services::validate_name(identity)?;
-                if client.ports.contains(&0) || (!client.ports.is_empty() && !self.transparent) {
-                    return Err(format!("clients.{identity}.ports requires transparent listener and nonzero ports").into());
+                if client.ports.contains(&0) || client.udp_ports.contains(&0) || ((!client.ports.is_empty() || !client.udp_ports.is_empty()) && !self.transparent) {
+                    return Err(format!("clients.{identity} ports/udp_ports requires transparent listener and nonzero ports").into());
                 }
                 for service in &client.services {
                     if !self.services.contains_key(service) {
@@ -641,7 +647,7 @@ impl Settings {
         }
         Ok(Self {
             protocol: config.protocol, mode: config.mode, interface, transport_namespace: config.transport_namespace, local_ip, dual_stack, peer_ip: config.peer,
-            wire_port: config.port, listen: None, target: None, dynamic: false, virtual_ip: config.virtual_ip, transparent: config.transparent,
+            wire_port: config.port, listen: None, target: None, dynamic: false, virtual_ip: config.virtual_ip, udp_ports: config.udp_ports, transparent: config.transparent,
             socks_auth: None, services: config.services, forwards: config.forwards, tls, client_permissions, manage_firewall: config.manage_firewall,
             max_connections: config.max_connections, tuning, send_cache, service_tuning, forward_tuning,
         })
@@ -667,7 +673,7 @@ impl Settings {
             protocol, mode, interface: interface.clone(), transport_namespace: None, local_ip: local_ip.parse()?, dual_stack:false,
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
-            dynamic: false, virtual_ip: None, transparent: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
+            dynamic: false, virtual_ip: None, udp_ports: BTreeSet::new(), transparent: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
             max_connections: default_connections(), tuning: Tuning { fixed_bps, fec_enabled: false, ..Tuning::default() }, send_cache: None, service_tuning: BTreeMap::new(), forward_tuning: BTreeMap::new(),
         })
     }

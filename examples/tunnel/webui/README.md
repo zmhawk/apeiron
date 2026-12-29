@@ -1,6 +1,6 @@
 # Apeiron Web UI
 
-集中管理 Apeiron Tunnel 节点、虚拟 IP 与 TCP 端口 ACL。Go、SQLite、Vue 3，前端内嵌于单一二进制。
+集中管理 Apeiron Tunnel 节点、虚拟 IP 与 TCP/UDP 端口 ACL。Go、SQLite、Vue 3，前端内嵌于单一二进制。
 
 ## 构建
 

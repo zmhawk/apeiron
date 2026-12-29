@@ -113,12 +113,19 @@ mod linux {
     impl H2Session {
         async fn open(&self, destination: Option<&http::uri::Authority>, name: Option<&str>, reverse: bool)
             -> Result<(h2::client::ResponseFuture, h2::SendStream<bytes::Bytes>), Error> {
+            http2::open_request(&mut self.ready().await?, destination, name, reverse)
+        }
+        async fn open_udp(&self, destination: &http::uri::Authority)
+            -> Result<(h2::client::ResponseFuture, h2::SendStream<bytes::Bytes>), Error> {
+            http2::open_udp_request(&mut self.ready().await?,destination)
+        }
+        async fn ready(&self) -> Result<h2::client::SendRequest<bytes::Bytes>, Error> {
             // Serialize the cold handshake only, not data transfer. All
             // callers subsequently get independent CONNECT streams.
             let mut cached = self.client.lock().await;
             if let Some(client) = cached.as_ref() {
-                if let Ok(Ok(mut ready)) = timeout(SETUP, client.clone().ready()).await {
-                    return http2::open_request(&mut ready, destination, name, reverse);
+                if let Ok(Ok(ready)) = timeout(SETUP, client.clone().ready()).await {
+                    return Ok(ready);
                 }
                 *cached = None;
             }
@@ -137,8 +144,99 @@ mod linux {
                 _ => return Err("wrong TLS role".into()),
             };
             *cached = Some(client.clone());
-            let mut ready = timeout(SETUP, client.ready()).await??;
-            http2::open_request(&mut ready, destination, name, reverse)
+            Ok(timeout(SETUP, client.ready()).await??)
+        }
+    }
+
+    struct PendingDatagram {
+        data: bytes::Bytes,
+        _budget: tokio::sync::OwnedSemaphorePermit,
+    }
+
+    async fn udp_association(
+        socket: Arc<super::transparent::UdpIngress>,
+        source: SocketAddr,
+        session: Arc<H2Session>,
+        mut queue: tokio::sync::mpsc::Receiver<PendingDatagram>,
+    ) -> Result<(),Error> {
+        let (reply, mut send) = session.open_udp(&socket.target.to_string().parse()?).await?;
+        let reply=timeout(SETUP,reply).await??;
+        if !reply.status().is_success() {return Err(format!("UDP CONNECT: {}",reply.status()).into());}
+        let mut reader=http2::udp::Reader::new(reply.into_body());
+        let activity=http2::udp::Activity::new();
+        let upload=async {
+            while let Some(packet)=tokio::select! {
+                packet=queue.recv()=>packet,
+                reset=std::future::poll_fn(|cx|send.poll_reset(cx))=>return Err::<(),Error>(match reset {Ok(r)=>h2::Error::from(r),Err(e)=>e}.into()),
+            } {
+                http2::udp::send(&mut send,&packet.data).await?;
+                activity.touch();
+            }
+            Ok::<(),Error>(())
+        };
+        let download=async {
+            while let Some(packet)=reader.next().await? {
+                match socket.send(&packet,source).await {
+                    Ok(_) => (),
+                    Err(e) if e.raw_os_error()==Some(libc::EMSGSIZE) => (),
+                    Err(e) => return Err(e.into()),
+                }
+                activity.touch();
+            }
+            Ok::<(),Error>(())
+        };
+        tokio::select! {r=upload=>r,r=download=>r,_=activity.expired()=>Ok(())}
+    }
+
+    async fn udp_ingress(
+        socket: Arc<super::transparent::UdpIngress>,
+        session: Arc<H2Session>,
+        slots: Arc<Semaphore>,
+        budget: Arc<Semaphore>,
+    ) -> Result<(),Error> {
+        use tokio::sync::mpsc;
+        let mut flows=std::collections::HashMap::<SocketAddr,(u64,mpsc::Sender<PendingDatagram>)>::new();
+        let mut active=tokio::task::JoinSet::new();
+        let mut sequence=0u64;
+        let mut buffer=vec![0u8;http2::udp::MAX_DATAGRAM+1];
+        loop {
+            tokio::select! {
+                biased;
+                done=active.join_next(),if !active.is_empty()=>{
+                    if let Some(Ok((source,id)))=done {
+                        if flows.get(&source).is_some_and(|(current,_)|*current==id){flows.remove(&source);}
+                    }
+                }
+                result=socket.recv(&mut buffer)=>{
+                    let (n,source)=result?;
+                    if n>http2::udp::MAX_DATAGRAM{continue}
+                    let Ok(permit)=budget.clone().try_acquire_many_owned((n+2) as u32) else {continue};
+                    let packet=PendingDatagram{data:bytes::Bytes::copy_from_slice(&buffer[..n]),_budget:permit};
+                    let packet=if let Some((_,tx))=flows.get(&source) {
+                        match tx.try_send(packet){
+                            Ok(())|Err(mpsc::error::TrySendError::Full(_))=>continue,
+                            Err(mpsc::error::TrySendError::Closed(packet))=>{
+                                flows.remove(&source);
+                                packet
+                            }
+                        }
+                    } else {packet};
+                    let Ok(slot)=slots.clone().try_acquire_owned() else {continue};
+                    sequence=sequence.wrapping_add(1);
+                    let id=sequence;
+                    let (tx,rx)=mpsc::channel(64);
+                    if tx.try_send(packet).is_err(){continue}
+                    flows.insert(source,(id,tx));
+                    let (sock,session)=(socket.clone(),session.clone());
+                    active.spawn(async move{
+                        let _slot=slot;
+                        if let Err(e)=udp_association(sock,source,session,rx).await {
+                            eprintln!("UDP association {source}: {e}");
+                        }
+                        (source,id)
+                    });
+                }
+            }
         }
     }
 
@@ -419,8 +517,14 @@ mod linux {
                     config.tls.clone(), config.protocol, slots.clone(), tuning, get_session(tuning)));
             }
             if let Some(ip) = config.virtual_ip {
-                let mut ingress = super::transparent::Ingress::bind(ip)?;
+                let mut ingress = super::transparent::Ingress::bind(ip,&config.udp_ports)?;
                 let session = get_session(config.tuning).ok_or("transparent ingress requires H2")?;
+                let udp_slots=Arc::new(Semaphore::new(http2::udp::MAX_ASSOCIATIONS));
+                let udp_budget=Arc::new(Semaphore::new(16*1024*1024));
+                for socket in ingress.udp_sockets() {
+                    eprintln!("transparent [{group}] UDP {}",socket.target);
+                    tasks.spawn(udp_ingress(socket,session.clone(),udp_slots.clone(),udp_budget.clone()));
+                }
                 eprintln!("transparent [{group}] listening on {ip}:*");
                 tasks.spawn(async move {
                     loop {

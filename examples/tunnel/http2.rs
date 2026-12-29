@@ -13,6 +13,8 @@ use tokio::{
     time::timeout,
 };
 type Error = Box<dyn std::error::Error + Send + Sync>;
+#[path="udp_h2.rs"]
+pub(super) mod udp;
 const AUTHORITY: &str = "tunnel.invalid:443";
 // The HTTP/2 encoder's local queue is separate from the network flow window.
 // Larger frames and source reads reduce wakeups and frame bookkeeping.
@@ -370,6 +372,15 @@ pub fn open_request(
     Ok(client.send_request(request.body(())?, false)?)
 }
 
+pub fn open_udp_request(
+    client: &mut h2::client::SendRequest<Bytes>, destination: &Authority,
+) -> Result<(h2::client::ResponseFuture, SendStream<Bytes>), Error> {
+    let request = Request::builder().method(Method::CONNECT)
+        .version(Version::HTTP_2).uri(destination.as_str())
+        .header(udp::HEADER,"udp").body(())?;
+    Ok(client.send_request(request, false)?)
+}
+
 pub async fn forward(local: &mut TcpStream, reply: h2::client::ResponseFuture,
     send: SendStream<Bytes>, dynamic: bool, socks_connected: &mut bool) -> Result<(), Error> {
     let reply = timeout(SETUP, reply).await??;
@@ -445,6 +456,7 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
     let ping = conn.ping_pong().ok_or("H2 ping handle unavailable")?;
     let heartbeat_task = keep_alive(ping, heartbeat, activity);
     tokio::pin!(heartbeat_task);
+    let udp_slots=Arc::new(tokio::sync::Semaphore::new(udp::MAX_ASSOCIATIONS));
     loop {
         let request = tokio::select! {
             result = &mut heartbeat_task => return result,
@@ -492,6 +504,35 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
                 super::config::valid_virtual_ip(ip).then_some(port)
             })
         } else { None };
+        let mut transports = req.headers().get_all(udp::HEADER).iter();
+        if let Some(transport) = transports.next() {
+            if transport.as_bytes() != b"udp" || transports.next().is_some() || transparent.is_none() {
+                reject(&mut reply, StatusCode::BAD_REQUEST);
+                continue;
+            }
+            let port=transparent.unwrap();
+            if !routing.select_udp_port(port) {
+                reject(&mut reply, StatusCode::FORBIDDEN);
+                continue;
+            }
+            let Ok(slot)=udp_slots.clone().try_acquire_owned() else {
+                reject(&mut reply, StatusCode::SERVICE_UNAVAILABLE);
+                continue;
+            };
+            let ip: std::net::IpAddr=req.uri().authority().and_then(requested_target)
+                .and_then(|(host,_)|host.parse().ok()).expect("validated virtual address");
+            tokio::spawn(async move {
+                let _slot=slot;
+                let result: Result<(),Error>=async {
+                    let Some(socket)=until_reset(&mut reply,udp::backend(ip,port)).await else {return Ok(())};
+                    let Ok(socket)=socket else {reject(&mut reply,StatusCode::BAD_GATEWAY);return Ok(())};
+                    let send=reply.send_response(Response::new(()),false)?;
+                    udp::relay(socket,req.into_body(),send).await
+                }.await;
+                if let Err(e)=result {eprintln!("UDP CONNECT: {e}");}
+            });
+            continue;
+        }
         let egress = if let Some(port) = transparent {
             let Some(target) = routing.select_port(port) else {
                 reject(&mut reply, StatusCode::FORBIDDEN);
@@ -589,6 +630,42 @@ mod tests {
         let (client,conn)=h2::client::handshake(client_io).await.unwrap();
         tokio::spawn(async move {let _=conn.await;});
         (client,rx)
+    }
+
+    #[tokio::test]
+    async fn udp_connect_preserves_datagrams_and_separate_acl() {
+        use std::collections::BTreeSet;
+        use tokio::net::UdpSocket;
+        let backend=UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port=backend.local_addr().unwrap().port();
+        let echo=tokio::spawn(async move {
+            let mut data=vec![0u8;udp::MAX_DATAGRAM+1];
+            loop {
+                let (n,src)=backend.recv_from(&mut data).await.unwrap();
+                backend.send_to(&data[..n],src).await.unwrap();
+            }
+        });
+        let routing=Routing::Named(Arc::new(services::NamedRoutes {transparent:true,..Default::default()}))
+            .restrict(Arc::new(BTreeSet::new()),Arc::from("test"),Arc::new(BTreeSet::from([1])),Arc::new(BTreeSet::from([port]))).unwrap();
+        let (a,b)=tokio::io::duplex(256*1024);
+        let server=tokio::spawn(accept(b,routing,1024*1024,Duration::from_secs(15),PeerActivity::new(),false));
+        let client=session(a,1024*1024,Duration::from_secs(15),PeerActivity::new(),false).await.unwrap();
+        let target=format!("10.250.0.2:{port}").parse().unwrap();
+        let mut ready=client.clone().ready().await.unwrap();
+        let (reply,mut send)=open_udp_request(&mut ready,&target).unwrap();
+        let response=reply.await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        let mut reader=udp::Reader::new(response.into_body());
+        for payload in [b"one".to_vec(), vec![], vec![0xab;if cfg!(target_os="macos"){8192}else{udp::MAX_DATAGRAM}],b"two".to_vec()] {
+            udp::send(&mut send,&payload).await.unwrap();
+            let got=timeout(SETUP,reader.next()).await.unwrap().unwrap().unwrap();
+            assert_eq!(&got[..],&payload[..]);
+        }
+        let (reply,_send)=open_udp_request(&mut client.clone().ready().await.unwrap(),&"10.250.0.2:1".parse().unwrap()).unwrap();
+        assert_eq!(reply.await.unwrap().status(),StatusCode::FORBIDDEN);
+        let (reply,_send)=open_request(&mut client.clone().ready().await.unwrap(),Some(&target),None,false).unwrap();
+        assert_eq!(reply.await.unwrap().status(),StatusCode::FORBIDDEN);
+        echo.abort();server.abort();
     }
 
     #[tokio::test(start_paused = true)]

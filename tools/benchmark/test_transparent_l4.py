@@ -30,6 +30,17 @@ for port in (18080, 18081, 18082):
     s = IPv6Server(("::1", port), Handler) if port == 18082 else socketserver.ThreadingTCPServer(("127.0.0.1", port), Handler)
     servers.append(s)
     threading.Thread(target=s.serve_forever, daemon=True).start()
+def udp_echo(family, address):
+    with socket.socket(family, socket.SOCK_DGRAM) as udp:
+        if family == socket.AF_INET6:
+            udp.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+        udp.bind(address)
+        while True:
+            data, sender=udp.recvfrom(65535)
+            udp.sendto(tag+data,sender)
+for port in (18090,18091):
+    for family,host in ((socket.AF_INET,"127.0.0.1"),(socket.AF_INET6,"::1")):
+        threading.Thread(target=udp_echo,args=(family,(host,port)),daemon=True).start()
 threading.Event().wait()
 """
 
@@ -52,6 +63,25 @@ with socket.create_connection((host, int(port)), timeout=20) as s:
     else:
         assert not output, (host, port, output)
         print(host, port, "denied", flush=True)
+"""
+
+UDP_CLIENT = r"""
+import socket, sys, hashlib
+host,port,tag,behavior=sys.argv[1:]
+family=socket.AF_INET6 if ":" in host else socket.AF_INET
+with socket.socket(family,socket.SOCK_DGRAM) as s:
+    s.settimeout(8 if behavior=="allow" else 1)
+    payloads=[b"one", b"", hashlib.shake_256(b"udp-over-h2").digest(30000), b"two"] if behavior=="allow" else [b"denied"]
+    for payload in payloads:
+        s.sendto(payload,(host,int(port)))
+        try:data,source=s.recvfrom(65535)
+        except (TimeoutError,ConnectionRefusedError):
+            assert behavior=="deny", (host,port,"UDP timeout")
+            print(host,port,"UDP denied")
+            continue
+        assert behavior=="allow" and data==tag.encode()+payload, (host,port,len(data),len(payload))
+        assert source[:2]==(host,int(port)), source
+    if behavior=="allow": print(host,port,"UDP boundaries and source verified")
 """
 
 
@@ -131,6 +161,7 @@ transparent = true
 [clients.test]
 fingerprint = "{fp['client']}"
 ports = [18080, 18082]
+udp_ports = [18090]
 """)
                 start(server, work/f"{role}-backend.log", "python3", "-u", "-c", BACKEND, role)
                 start(server, work/f"{role}.log", binary, "-c", work/role/"qtcp.toml")
@@ -140,6 +171,7 @@ protocol = "h2"
 peer = "192.0.2.6"
 port = 41000
 virtual_ip = "10.250.0.2"
+udp_ports = [18090,18091]
 [peers.a.tls]
 server_fingerprint = "{fp['a']}"
 [peers.b]
@@ -147,6 +179,7 @@ protocol = "h2"
 peer = "192.0.2.10"
 port = 41000
 virtual_ip = "fdab:250::3"
+udp_ports = [18090,18091]
 [peers.b.tls]
 server_fingerprint = "{fp['b']}"
 """)
@@ -166,6 +199,9 @@ server_fingerprint = "{fp['b']}"
                     print(ns(client, "python3", "-c", CLIENT, host, port, role, "allow"), flush=True)
                 for port in (18081, 18083):
                     print(ns(client, "python3", "-c", CLIENT, host, port, role, "deny"), flush=True)
+                print(ns(client,"python3","-c",UDP_CLIENT,host,18090,role,"allow"),flush=True)
+                print(ns(client,"python3","-c",UDP_CLIENT,host,18091,role,"deny"),flush=True)
+                print(ns(client,"python3","-c",UDP_CLIENT,host,18080,role,"deny"),flush=True)
             if bridge:
                 reject = """import socket,sys
 try:
@@ -182,6 +218,8 @@ else:
                     for port in (18081, 18083):
                         print(ns(allowed, "python3", "-c", CLIENT, host, port, role, "deny"), flush=True)
                     print(ns(denied, "python3", "-c", reject, host), flush=True)
+                    print(ns(allowed,"python3","-c",UDP_CLIENT,host,18090,role,"allow"),flush=True)
+                    print(ns(denied,"python3","-c",UDP_CLIENT,host,18090,role,"deny"),flush=True)
             for role in ("a", "b"):
                 ports = (work/f"{role}-backend.log").read_text().splitlines()
                 assert sorted(ports) == sorted(["18080", "18082"] * (2 if bridge else 1)), ports

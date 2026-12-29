@@ -27,6 +27,7 @@ const matchedNodes = computed(() => {
 const isEligible = n=>n&&['approved','manual'].includes(n.registration)
 const transparentTargets = computed(()=>eligibleNodes.value.filter(n=>n.protocol==='h2'))
 const parsedPorts = computed(()=>String(form.value.portsText||'').split(/[\s,，]+/).filter(Boolean).map(Number))
+const parsedUDPPorts = computed(()=>String(form.value.udpPortsText||'').split(/[\s,，]+/).filter(Boolean).map(Number))
 const aclSources = computed(()=>form.value.client_node_ids||[])
 const aclTargets = computed(()=>form.value.target_node_ids||[])
 const aclGroups = computed(()=>[
@@ -35,7 +36,7 @@ const aclGroups = computed(()=>[
 ].map(g=>({...g,items:nodes.value.filter(n=>g.eligible.some(e=>e.id===n.id)||g.chosen.includes(n.id))})))
 const matchedACLs = computed(()=>{
  const q=search.value.trim().toLowerCase()
- return transparentAccess.value.filter(a=>(!nodeFilter.value||[...a.client_node_ids,...a.target_node_ids].includes(Number(nodeFilter.value)))&&(!q||[...a.client_node_ids.map(nodeName),...a.target_node_ids.map(nodeName),...a.target_node_ids.map(id=>nodes.value.find(n=>n.id===id)?.virtual_ip),...a.ports,a.note].join(' ').toLowerCase().includes(q)))
+ return transparentAccess.value.filter(a=>(!nodeFilter.value||[...a.client_node_ids,...a.target_node_ids].includes(Number(nodeFilter.value)))&&(!q||[...a.client_node_ids.map(nodeName),...a.target_node_ids.map(nodeName),...a.target_node_ids.map(id=>nodes.value.find(n=>n.id===id)?.virtual_ip),...a.ports,...(a.udp_ports||[]),a.note].join(' ').toLowerCase().includes(q)))
 })
 function toggleACLNode(field,id,checked){
  if(checked&&!form.value[field].includes(id))form.value[field].push(id)
@@ -68,7 +69,7 @@ async function open(kind,item=null){
   const reported=item?.reported_addresses||[]
   form.value=item?{...item,reported_addresses:reported,selectedReports:item.addresses.filter(a=>reported.includes(a)),addressesText:item.addresses.filter(a=>!reported.includes(a)).join('\n'),listen_port:item.listen_port||item.reported_listen_port||41000}:nodeForm()
  }
- else form.value=item?{...item,client_node_ids:[...item.client_node_ids],target_node_ids:[...item.target_node_ids],portsText:item.ports.join(', ')}:{client_node_ids:[],target_node_ids:[],portsText:'',note:''}
+ else form.value=item?{...item,client_node_ids:[...item.client_node_ids],target_node_ids:[...item.target_node_ids],portsText:item.ports.join(', '),udpPortsText:(item.udp_ports||[]).join(', ')}:{client_node_ids:[],target_node_ids:[],portsText:'',udpPortsText:'',note:''}
  await nextTick();firstField.value?.focus()
 }
 async function approve(node,status){
@@ -87,8 +88,9 @@ async function save(){
   let data, path
   if(kind==='acl'){
    if(!aclSources.value.length||!aclTargets.value.length)throw new Error('请选择来源与目标节点')
-   if(!parsedPorts.value.length||parsedPorts.value.some(p=>!Number.isInteger(p)||p<1||p>65535)||new Set(parsedPorts.value).size!==parsedPorts.value.length)throw new Error('请输入不重复的有效 TCP 端口')
-   data={client_node_ids:aclSources.value,target_node_ids:aclTargets.value,ports:parsedPorts.value,note:f.note||''}
+   if(!parsedPorts.value.length&&!parsedUDPPorts.value.length)throw new Error('请输入 TCP 或 UDP 端口')
+   for(const ports of [parsedPorts.value,parsedUDPPorts.value])if(ports.some(p=>!Number.isInteger(p)||p<1||p>65535)||new Set(ports).size!==ports.length)throw new Error('请输入不重复的有效端口')
+   data={client_node_ids:aclSources.value,target_node_ids:aclTargets.value,ports:parsedPorts.value,udp_ports:parsedUDPPorts.value,note:f.note||''}
    path='/transparent-access'
   }else{
    data={name:f.name,addresses:formAddresses.value,listen_port:formAddresses.value.length?Number(f.listen_port):0,protocol:f.protocol,fingerprint:f.fingerprint||'',virtual_ip:f.virtual_ip||'',note:f.note||''};path='/nodes'
@@ -161,7 +163,7 @@ onUnmounted(()=>{window.removeEventListener('keydown',keydown);clearTimeout(toas
         <tbody><tr v-for="a in matchedACLs" :key="a.id">
          <td><div class="node-tags"><span v-for="id in a.client_node_ids" :key="id" class="node-chip">{{nodeName(id)}}</span></div></td>
          <td><div class="node-tags"><span v-for="id in a.target_node_ids" :key="id" class="node-chip" :title="nodes.find(n=>n.id===id)?.virtual_ip">{{nodeName(id)}}</span></div></td>
-         <td><code>{{a.ports.join(', ')}}</code><span v-if="aclUnavailable(a)" class="forward-warning" title="入口或审批待确认"> !</span></td>
+         <td><code v-if="a.ports.length">TCP {{a.ports.join(', ')}}</code><code v-if="a.udp_ports?.length"> UDP {{a.udp_ports.join(', ')}}</code><span v-if="aclUnavailable(a)" class="forward-warning" title="入口或审批待确认"> !</span></td>
          <td><div class="actions"><button @click="open('acl',a)">编辑</button><button class="delete" @click="remove('acl',a)">删除</button></div></td>
         </tr></tbody>
        </table>
@@ -196,7 +198,8 @@ onUnmounted(()=>{window.removeEventListener('keydown',keydown);clearTimeout(toas
         <div class="batch-title"><strong>{{group.title}}</strong><small>已选 {{group.chosen.length}} 个</small><button type="button" class="link" @click="form[group.field]=group.chosen.length===group.eligible.length?[]:group.eligible.map(n=>n.id)">{{group.chosen.length===group.eligible.length?'取消全选':'全选'}}</button></div>
         <div class="node-options"><label v-for="n in group.items" :key="n.id" class="node-option" :class="{chosen:group.chosen.includes(n.id)}"><input type="checkbox" :aria-label="group.title+' '+n.name" :checked="group.chosen.includes(n.id)" :disabled="!group.chosen.includes(n.id)&&!group.eligible.some(e=>e.id===n.id)" @change="toggleACLNode(group.field,n.id,$event.target.checked)"><span>{{n.name}}</span></label></div>
        </div>
-       <label>允许端口<input ref="firstField" v-model="form.portsText" required placeholder="22, 80, 443"></label>
+       <label>TCP 端口<input ref="firstField" v-model="form.portsText" placeholder="22, 80, 443"></label>
+       <label>UDP 端口<input v-model="form.udpPortsText" placeholder="53, 123"></label>
      </template>
      <label v-if="modal.kind!=='enroll'">备注<textarea v-model="form.note" rows="2" maxlength="1000" placeholder="可选"></textarea></label>
      <div v-if="formError" class="alert" role="alert">{{formError}}</div>

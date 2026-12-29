@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from test_transparent_l4 import BACKEND, CLIENT
+from test_transparent_l4 import BACKEND, CLIENT, UDP_CLIENT
 
 def main():
     tunnel, controller = map(lambda p: str(Path(p).resolve()), sys.argv[1:3])
@@ -77,13 +77,14 @@ def main():
             ids={r["name"]:r["id"] for r in rows}
             for id in ids.values():admin("PUT",f"/api/nodes/{id}/approval",{"status":"approved"})
             rows=admin("GET","/api/nodes");target=next(r["virtual_ip"] for r in rows if r["name"]=="B")
-            acl=admin("POST","/api/transparent-access",{"client_node_ids":[ids["A"]],"target_node_ids":[ids["B"]],"ports":[18080,18082]})
+            acl=admin("POST","/api/transparent-access",{"client_node_ids":[ids["A"]],"target_node_ids":[ids["B"]],"ports":[18080,18082],"udp_ports":[18090]})
             start(b,"backend.log","python3","-u","-c",BACKEND,"B")
             wait_until(lambda:"qtcp_l4_" in ns(a,"nft","list","tables"))
             def transfer(port,behavior="allow"):
                 return ns(a,"python3","-c",CLIENT,target,str(port),"B",behavior,timeout=30)
             print("managed ACL",wait_until(lambda:transfer(18080)),flush=True)
             print(transfer(18082),flush=True);print(transfer(18081,"deny"),flush=True)
+            print(ns(a,"python3","-c",UDP_CLIENT,target,"18090","B","allow",timeout=35),flush=True)
             cache=d/"A.key.controller-cache";previous=hashlib.sha256(cache.read_bytes()).hexdigest()
             # Wrong signing pin and ambiguous local/controller mode both fail.
             bad=base+"#SHA256:"+"A"*43

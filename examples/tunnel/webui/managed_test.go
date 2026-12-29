@@ -86,14 +86,21 @@ func TestManagedPull(t *testing.T) {
 	for _, id := range []string{"1", "2", "3"} {
 		call("PUT", "/api/nodes/"+id+"/approval", map[string]string{"status": "approved"}, 200, true)
 	}
-	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{1}, TargetNodeIDs: []int64{2}, Ports: []int{22, 443}}, 201, true)
-	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{1}, TargetNodeIDs: []int64{2, 3}, Ports: []int{1080}}, 201, true)
+	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{1}, TargetNodeIDs: []int64{2}, Ports: []int{22, 443}, UDPPorts: []int{53, 123}}, 201, true)
+	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{1}, TargetNodeIDs: []int64{2, 3}, Ports: []int{1080}, UDPPorts: []int{53}}, 201, true)
 	aconf, bconf, cconf := pull(actors[0]), pull(actors[1]), pull(actors[2])
 	if !strings.Contains(aconf.Config, "[peers.node_2]") || !strings.Contains(aconf.Config, "[peers.node_3]") || strings.Contains(aconf.Config, "[listen]") {
 		t.Fatal("wrong outbound peers")
 	}
 	if !strings.Contains(bconf.Config, "ports = [22,443,1080]") || !strings.Contains(cconf.Config, "ports = [1080]") || strings.Contains(bconf.Config, actors[2].fp) {
 		t.Fatal("wrong inbound ACL")
+	}
+	if !strings.Contains(aconf.Config, "udp_ports = [53,123]") || !strings.Contains(bconf.Config, "udp_ports = [53,123]") || !strings.Contains(cconf.Config, "udp_ports = [53]") {
+		t.Fatal("UDP ACL missing or leaked")
+	}
+	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{2}, TargetNodeIDs: []int64{3}, UDPPorts: []int{5353}}, 201, true)
+	if !strings.Contains(pull(actors[2]).Config, "udp_ports = [5353]") {
+		t.Fatal("UDP-only ACL missing")
 	}
 	if aconf.Config != pull(actors[0]).Config {
 		t.Fatal("unstable config")
@@ -103,7 +110,7 @@ func TestManagedPull(t *testing.T) {
 	if p := pull(actors[0]); p.Status != "rejected" || p.Config != "" {
 		t.Fatal("revocation failed")
 	}
-	if p := pull(actors[1]); p.Config != "" {
+	if p := pull(actors[1]); strings.Contains(p.Config, "[listen]") || !strings.Contains(p.Config, "udp_ports = [5353]") {
 		t.Fatal("peer revocation failed")
 	}
 }

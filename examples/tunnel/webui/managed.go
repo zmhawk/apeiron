@@ -135,35 +135,51 @@ func listenerFamily(n Node) string {
 
 // Compute only the authenticated node's effective routes; overlapping ACLs
 // union permitted ports, never grant on the basis of a display name.
+func sortedPorts(ports map[int]bool) string {
+	p := make([]int, 0, len(ports))
+	for port := range ports {
+		p = append(p, port)
+	}
+	sort.Ints(p)
+	encoded, _ := json.Marshal(p)
+	return string(encoded)
+}
 func buildManagedConfig(ctx context.Context, tx *sql.Tx, self Node) (string, error) {
 	type pair struct{ source, target int64 }
 	grants := map[pair]map[int]bool{}
-	rows, e := tx.QueryContext(ctx, `SELECT s.node_id,t.node_id,a.ports FROM transparent_access a JOIN transparent_sources s ON s.access_id=a.id JOIN transparent_targets t ON t.access_id=a.id JOIN nodes ns ON ns.id=s.node_id JOIN nodes nt ON nt.id=t.node_id
+	udpGrants := map[pair]map[int]bool{}
+	rows, e := tx.QueryContext(ctx, `SELECT s.node_id,t.node_id,a.ports,a.udp_ports FROM transparent_access a JOIN transparent_sources s ON s.access_id=a.id JOIN transparent_targets t ON t.access_id=a.id JOIN nodes ns ON ns.id=s.node_id JOIN nodes nt ON nt.id=t.node_id
  WHERE s.node_id<>t.node_id AND (s.node_id=? OR t.node_id=?) AND ns.registration='approved' AND nt.registration='approved' AND ns.fingerprint<>'' AND nt.fingerprint<>'' AND nt.protocol='h2' AND nt.listen_port>0`, self.ID, self.ID)
 	if e != nil {
 		return "", e
 	}
 	for rows.Next() {
 		var k pair
-		var raw string
-		if e = rows.Scan(&k.source, &k.target, &raw); e != nil {
+		var raw, rawUDP string
+		if e = rows.Scan(&k.source, &k.target, &raw, &rawUDP); e != nil {
 			rows.Close()
 			return "", e
 		}
-		var ports []int
-		if e = json.Unmarshal([]byte(raw), &ports); e != nil {
-			rows.Close()
-			return "", e
-		}
-		if grants[k] == nil {
-			grants[k] = map[int]bool{}
-		}
-		for _, p := range ports {
-			if p < 1 || p > 65535 {
+		for i, raw := range []string{raw, rawUDP} {
+			var ports []int
+			if e = json.Unmarshal([]byte(raw), &ports); e != nil {
 				rows.Close()
-				return "", fmt.Errorf("invalid stored ACL")
+				return "", e
 			}
-			grants[k][p] = true
+			selected := grants
+			if i == 1 {
+				selected = udpGrants
+			}
+			if selected[k] == nil {
+				selected[k] = map[int]bool{}
+			}
+			for _, p := range ports {
+				if p < 1 || p > 65535 {
+					rows.Close()
+					return "", fmt.Errorf("invalid stored ACL")
+				}
+				selected[k][p] = true
+			}
 		}
 	}
 	e = rows.Err()
@@ -214,6 +230,9 @@ func buildManagedConfig(ctx context.Context, tx *sql.Tx, self Node) (string, err
 			sort.Ints(ports)
 			p, _ := json.Marshal(ports)
 			fmt.Fprintf(&b, "\n[clients.node_%d]\nfingerprint = %q\nports = %s\n", n.ID, n.Fingerprint, p)
+			if len(udpGrants[k]) > 0 {
+				fmt.Fprintf(&b, "udp_ports = %s\n", sortedPorts(udpGrants[k]))
+			}
 		}
 	}
 	for _, k := range keys {
@@ -232,7 +251,11 @@ func buildManagedConfig(ctx context.Context, tx *sql.Tx, self Node) (string, err
 		if e != nil {
 			return "", e
 		}
-		fmt.Fprintf(&b, "\n[peers.node_%d]\nprotocol = \"h2\"\npeer = %q\nport = %d\nvirtual_ip = %q\n[peers.node_%d.tls]\nserver_fingerprint = %q\n[peers.node_%d.tuning]\nfec_key = %q\n", n.ID, address, n.ListenPort, n.VirtualIP, n.ID, n.Fingerprint, n.ID, key)
+		fmt.Fprintf(&b, "\n[peers.node_%d]\nprotocol = \"h2\"\npeer = %q\nport = %d\nvirtual_ip = %q\n", n.ID, address, n.ListenPort, n.VirtualIP)
+		if len(udpGrants[k]) > 0 {
+			fmt.Fprintf(&b, "udp_ports = %s\n", sortedPorts(udpGrants[k]))
+		}
+		fmt.Fprintf(&b, "[peers.node_%d.tls]\nserver_fingerprint = %q\n[peers.node_%d.tuning]\nfec_key = %q\n", n.ID, n.Fingerprint, n.ID, key)
 	}
 	return b.String(), nil
 }

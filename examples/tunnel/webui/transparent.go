@@ -19,6 +19,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS node_virtual_ip ON nodes(virtual_ip) WHERE vir
 CREATE TABLE IF NOT EXISTS transparent_access (
  id INTEGER PRIMARY KEY,
  ports TEXT NOT NULL,
+ udp_ports TEXT NOT NULL DEFAULT '[]',
  note TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS transparent_sources (
@@ -100,6 +101,14 @@ func migrateTransparent(db *sql.DB) error {
 			return err
 		}
 	}
+	if err = tx.QueryRow("SELECT count(*) FROM pragma_table_info('transparent_access') WHERE name='udp_ports'").Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		if _, err = tx.Exec("ALTER TABLE transparent_access ADD COLUMN udp_ports TEXT NOT NULL DEFAULT '[]'"); err != nil {
+			return err
+		}
+	}
 	if err = allocateMissingVirtualIPs(context.Background(), tx); err != nil {
 		return err
 	}
@@ -123,6 +132,7 @@ type TransparentAccess struct {
 	ClientNodeIDs []int64 `json:"client_node_ids"`
 	TargetNodeIDs []int64 `json:"target_node_ids"`
 	Ports         []int   `json:"ports"`
+	UDPPorts      []int   `json:"udp_ports"`
 	Note          string  `json:"note"`
 }
 
@@ -130,7 +140,7 @@ func (a *app) transparentAccess(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.db.QueryContext(r.Context(), `SELECT a.id,
  (SELECT json_group_array(node_id) FROM transparent_sources WHERE access_id=a.id),
  (SELECT json_group_array(node_id) FROM transparent_targets WHERE access_id=a.id),
- a.ports,a.note FROM transparent_access a ORDER BY a.id`)
+ a.ports,a.udp_ports,a.note FROM transparent_access a ORDER BY a.id`)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -139,8 +149,8 @@ func (a *app) transparentAccess(w http.ResponseWriter, r *http.Request) {
 	out := []TransparentAccess{}
 	for rows.Next() {
 		var f TransparentAccess
-		var sources, targets, ports string
-		if err = rows.Scan(&f.ID, &sources, &targets, &ports, &f.Note); err != nil {
+		var sources, targets, ports, udpPorts string
+		if err = rows.Scan(&f.ID, &sources, &targets, &ports, &udpPorts, &f.Note); err != nil {
 			dbError(w, err)
 			return
 		}
@@ -149,6 +159,9 @@ func (a *app) transparentAccess(w http.ResponseWriter, r *http.Request) {
 		}
 		if err == nil {
 			err = json.Unmarshal([]byte(ports), &f.Ports)
+		}
+		if err == nil {
+			err = json.Unmarshal([]byte(udpPorts), &f.UDPPorts)
 		}
 		if err != nil {
 			dbError(w, err)
@@ -243,7 +256,7 @@ func (a *app) saveTransparentAccess(w http.ResponseWriter, r *http.Request) {
 	} else {
 		f.ID = 0
 	}
-	if len(f.ClientNodeIDs) == 0 || len(f.TargetNodeIDs) == 0 || len(f.Ports) == 0 {
+	if len(f.ClientNodeIDs) == 0 || len(f.TargetNodeIDs) == 0 || len(f.Ports)+len(f.UDPPorts) == 0 {
 		fail(w, 400, "请选择来源、目标和允许端口")
 		return
 	}
@@ -253,13 +266,15 @@ func (a *app) saveTransparentAccess(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "备注最多 1000 字符")
 		return
 	}
-	seenPorts := map[int]bool{}
-	for _, port := range f.Ports {
-		if port < 1 || port > 65535 || seenPorts[port] {
-			fail(w, 400, "端口必须为 1–65535 且不能重复")
-			return
+	for _, ports := range [][]int{f.Ports, f.UDPPorts} {
+		seenPorts := map[int]bool{}
+		for _, port := range ports {
+			if port < 1 || port > 65535 || seenPorts[port] {
+				fail(w, 400, "同一协议端口必须为 1–65535 且不能重复")
+				return
+			}
+			seenPorts[port] = true
 		}
-		seenPorts[port] = true
 	}
 	// The Cartesian product excludes a node talking to itself.
 	if len(f.ClientNodeIDs) == 1 && len(f.TargetNodeIDs) == 1 && f.ClientNodeIDs[0] == f.TargetNodeIDs[0] {
@@ -303,10 +318,18 @@ func (a *app) saveTransparentAccess(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	}
+	if f.Ports == nil {
+		f.Ports = []int{}
+	}
+	if f.UDPPorts == nil {
+		f.UDPPorts = []int{}
+	}
 	sort.Ints(f.Ports)
+	sort.Ints(f.UDPPorts)
 	ports, _ := json.Marshal(f.Ports)
+	udpPorts, _ := json.Marshal(f.UDPPorts)
 	if update {
-		result, e := tx.ExecContext(ctx, "UPDATE transparent_access SET ports=?,note=? WHERE id=?", string(ports), f.Note, f.ID)
+		result, e := tx.ExecContext(ctx, "UPDATE transparent_access SET ports=?,udp_ports=?,note=? WHERE id=?", string(ports), string(udpPorts), f.Note, f.ID)
 		if e != nil {
 			dbError(w, e)
 			return
@@ -327,7 +350,7 @@ func (a *app) saveTransparentAccess(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		result, e := tx.ExecContext(ctx, "INSERT INTO transparent_access(ports,note) VALUES(?,?)", string(ports), f.Note)
+		result, e := tx.ExecContext(ctx, "INSERT INTO transparent_access(ports,udp_ports,note) VALUES(?,?,?)", string(ports), string(udpPorts), f.Note)
 		if e != nil {
 			dbError(w, e)
 			return

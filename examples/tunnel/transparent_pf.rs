@@ -1,6 +1,7 @@
 //! macOS kernel TCP termination. PF redirects loopback traffic for one exact
 //! virtual host; DIOCNATLOOK recovers its original destination.
-use super::valid_virtual_ip;
+use super::{valid_virtual_ip,UdpIngress};
+use std::{collections::BTreeSet,sync::Arc};
 use crate::firewall::{enable_token, owned_lock, pf};
 use std::{
     fs::File,
@@ -9,7 +10,7 @@ use std::{
     os::fd::AsRawFd,
     process::Command,
 };
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 
 // Darwin XNU bsd/net/pfvar.h: struct pfioc_natlook, DIOCNATLOOK.
 // Four 16-byte addresses, four 4-byte transport-port unions, four u8 fields.
@@ -20,7 +21,7 @@ const PF_OUT: u8 = 2;
 const PREFIX: &str = "com.apple/apeiron-l4-";
 
 impl NatLookup {
-    fn new(peer: SocketAddr, local: SocketAddr) -> io::Result<Self> {
+    fn new(peer: SocketAddr, local: SocketAddr, protocol: u8) -> io::Result<Self> {
         if peer.is_ipv4() != local.is_ipv4() {
             return Err(io::Error::other("PF socket address families differ"));
         }
@@ -40,7 +41,7 @@ impl NatLookup {
         }
         req.0[64..66].copy_from_slice(&peer.port().to_be_bytes());
         req.0[68..70].copy_from_slice(&local.port().to_be_bytes());
-        req.0[81] = libc::IPPROTO_TCP as u8;
+        req.0[81] = protocol;
         req.0[83] = PF_OUT;
         Ok(req)
     }
@@ -57,16 +58,31 @@ impl NatLookup {
 fn family(ip: IpAddr) -> &'static str {
     if ip.is_ipv4() { "-inet" } else { "-inet6" }
 }
-fn rules(ip: IpAddr, local: SocketAddr) -> io::Result<String> {
+fn rules(ip: IpAddr, local: SocketAddr, udp: &[(u16,SocketAddr)]) -> io::Result<String> {
     if !valid_virtual_ip(ip) || !local.ip().is_loopback() || ip.is_ipv4() != local.is_ipv4() || local.port() == 0 {
         return Err(io::Error::other("invalid virtual PF listener"));
     }
     let fam = if ip.is_ipv4() { "inet" } else { "inet6" };
-    Ok(format!(
-        "rdr pass on lo0 {fam} proto tcp from any to {ip} -> {} port {}\npass out quick on lo0 {fam} proto tcp from any to {ip} no state\n",
-        local.ip(), local.port()
-    ))
+    let mut redirect=format!("rdr pass on lo0 {fam} proto tcp from any to {ip} -> {} port {}\n",local.ip(),local.port());
+    let mut filter=format!("pass out quick on lo0 {fam} proto tcp from any to {ip} no state\n");
+    for &(port,socket) in udp {
+        if port==0 || socket.ip()!=local.ip() || socket.port()==0 {return Err(io::Error::other("invalid UDP PF listener"));}
+        redirect.push_str(&format!("rdr pass on lo0 {fam} proto udp from any to {ip} port {port} -> {} port {}\n",socket.ip(),socket.port()));
+        filter.push_str(&format!("pass out quick on lo0 {fam} proto udp from any to {ip} port {port} no state\n"));
+    }
+    filter.push_str(&format!("block out quick on lo0 {fam} proto udp from any to {ip}\n"));
+    Ok(redirect+&filter)
 }
+pub(super) fn udp_destination(dev:&File,peer:SocketAddr,local:SocketAddr,target:SocketAddr)->io::Result<bool> {
+    let mut req=NatLookup::new(peer,local,libc::IPPROTO_UDP as u8)?;
+    if unsafe{libc::ioctl(dev.as_raw_fd(),DIOCNATLOOK,&mut req)}!=0 {
+        let error=io::Error::last_os_error();
+        if matches!(error.raw_os_error(),Some(libc::ENOENT|libc::E2BIG|libc::EINVAL)){return Ok(false)}
+        return Err(error);
+    }
+    Ok(req.destination()?==target)
+}
+
 fn route(args: &[&str]) -> io::Result<String> {
     let out = Command::new("/sbin/route").arg("-n").args(args).output()?;
     if !out.status.success() {
@@ -112,7 +128,8 @@ fn clear_record(lock: &mut File) -> io::Result<()> {
 
 pub struct Ingress {
     listener: TcpListener,
-    dev: File,
+    dev: Arc<File>,
+    udp_sockets: Vec<Arc<UdpIngress>>,
     ip: IpAddr,
     anchor: String,
     anchor_installed: bool,
@@ -121,7 +138,7 @@ pub struct Ingress {
     lock: File,
 }
 impl Ingress {
-    pub fn bind(ip: IpAddr) -> io::Result<Self> {
+    pub fn bind(ip: IpAddr, udp_ports:&BTreeSet<u16>) -> io::Result<Self> {
         if !valid_virtual_ip(ip) { return Err(io::Error::other("invalid virtual IP")); }
         let mut lock = owned_lock(&format!("transparent-{ip}"))?;
         // Root-owned per-address recovery record. Only clean a previous
@@ -150,15 +167,22 @@ impl Ingress {
         let loopback = if ip.is_ipv4() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { IpAddr::V6(Ipv6Addr::LOCALHOST) };
         socket.bind(SocketAddr::new(loopback, 0))?;
         let listener = socket.listen(1024)?;
-        let dev = File::open("/dev/pf")?;
+        let dev = Arc::new(File::open("/dev/pf")?);
+        let mut udp_sockets=Vec::new();
+        for &port in udp_ports {
+            let socket=std::net::UdpSocket::bind(SocketAddr::new(loopback,0))?;
+            socket.set_nonblocking(true)?;
+            udp_sockets.push(Arc::new(UdpIngress{socket:UdpSocket::from_std(socket)?,target:SocketAddr::new(ip,port),dev:dev.clone()}));
+        }
+        let udp_rules=udp_sockets.iter().map(|sock|Ok((sock.target.port(),sock.socket.local_addr()?))).collect::<io::Result<Vec<_>>>()?;
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         ip.hash(&mut hash);
         let anchor = format!("{PREFIX}{}-{:016x}", std::process::id(), hash.finish());
-        let rule = rules(ip, listener.local_addr()?)?;
+        let rule = rules(ip, listener.local_addr()?, &udp_rules)?;
         pf(&["-a", &anchor, "-n", "-f", "-"], Some(&rule))?;
         let mut ingress = Self {
-            listener, dev, ip, anchor, anchor_installed: false, token: None,
+            listener, dev, udp_sockets, ip, anchor, anchor_installed: false, token: None,
             route_installed: false, lock,
         };
         ingress.record()?;
@@ -181,10 +205,11 @@ impl Ingress {
         writeln!(self.lock, "{} {} {}", self.anchor, self.token.unwrap_or(0), self.route_installed as u8)?;
         self.lock.sync_data()
     }
+    pub fn udp_sockets(&self)->Vec<Arc<UdpIngress>> {self.udp_sockets.clone()}
     pub async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
         loop {
             let (stream, peer) = self.listener.accept().await?;
-            let mut req = NatLookup::new(peer, stream.local_addr()?)?;
+            let mut req = NatLookup::new(peer, stream.local_addr()?,libc::IPPROTO_TCP as u8)?;
             let result = unsafe { libc::ioctl(self.dev.as_raw_fd(), DIOCNATLOOK, &mut req) };
             if result != 0 {
                 let error = io::Error::last_os_error();
@@ -233,7 +258,7 @@ mod tests {
             let peer: SocketAddr = peer.parse().unwrap();
             let local: SocketAddr = local.parse().unwrap();
             let target: SocketAddr = target.parse().unwrap();
-            let mut req = NatLookup::new(peer, local).unwrap();
+            let mut req = NatLookup::new(peer, local,libc::IPPROTO_TCP as u8).unwrap();
             assert_eq!(&req.0[64..66], &54321u16.to_be_bytes());
             assert_eq!(&req.0[68..70], &8080u16.to_be_bytes());
             assert_eq!(req.0[83], PF_OUT);
@@ -248,9 +273,9 @@ mod tests {
     #[test]
     fn exact_loopback_scope_and_cleanup() {
         let ip = "10.250.0.2".parse().unwrap();
-        assert_eq!(rules(ip, "127.0.0.1:5555".parse().unwrap()).unwrap(),
-            "rdr pass on lo0 inet proto tcp from any to 10.250.0.2 -> 127.0.0.1 port 5555\npass out quick on lo0 inet proto tcp from any to 10.250.0.2 no state\n");
-        assert!(rules(ip, "0.0.0.0:5555".parse().unwrap()).is_err());
+        assert_eq!(rules(ip, "127.0.0.1:5555".parse().unwrap(),&[]).unwrap(),
+            "rdr pass on lo0 inet proto tcp from any to 10.250.0.2 -> 127.0.0.1 port 5555\npass out quick on lo0 inet proto tcp from any to 10.250.0.2 no state\nblock out quick on lo0 inet proto udp from any to 10.250.0.2\n");
+        assert!(rules(ip, "0.0.0.0:5555".parse().unwrap(),&[]).is_err());
         assert!(is_owned_route("destination: 10.250.0.2\ninterface: lo0\nflags: <UP,HOST,DONE,STATIC>\n", ip));
         assert!(!is_owned_route("destination: 10.250.0.0\ninterface: lo0\nflags: <UP,DONE,STATIC>\n", ip));
         assert!(!is_owned_route("destination: 10.250.0.2\ninterface: en0\nflags: <UP,HOST,DONE,STATIC>\n", ip));

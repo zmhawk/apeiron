@@ -1,10 +1,35 @@
 //! Virtual-IP stream ingress. Linux terminates application TCP in the kernel;
 //! the H2 CONNECT carries bytes, not original IP packets.
 use super::config::valid_virtual_ip;
+use std::{io, net::SocketAddr, sync::Arc};
+use tokio::net::UdpSocket;
+
+pub struct UdpIngress {
+    pub target: SocketAddr,
+    socket: UdpSocket,
+    #[cfg(target_os="macos")]
+    dev: Arc<std::fs::File>,
+}
+impl UdpIngress {
+    pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            let (n, peer) = self.socket.recv_from(buffer).await?;
+            #[cfg(target_os="macos")]
+            if !pf::udp_destination(&self.dev,peer,self.socket.local_addr()?,self.target)? { continue; }
+            return Ok((n,peer));
+        }
+    }
+    pub async fn send(&self, buffer: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        self.socket.send_to(buffer,peer).await
+    }
+}
+
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::valid_virtual_ip;
+    use super::{valid_virtual_ip,UdpIngress};
+    use std::{collections::BTreeSet,sync::Arc};
+    use tokio::net::UdpSocket;
     use std::{io::{self, Write}, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
         os::fd::AsRawFd, process::{Command, Stdio}, sync::atomic::{AtomicU64, Ordering}};
     use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -49,8 +74,37 @@ mod linux {
         Ok(())
     }
 
+    fn udp_bind(target: SocketAddr) -> io::Result<UdpSocket> {
+        use std::os::fd::FromRawFd;
+        let (family, level, option) = if target.is_ipv4() {
+            (libc::AF_INET,libc::SOL_IP,libc::IP_TRANSPARENT)
+        } else { (libc::AF_INET6,libc::SOL_IPV6,libc::IPV6_TRANSPARENT) };
+        let fd=unsafe{libc::socket(family,libc::SOCK_DGRAM|libc::SOCK_NONBLOCK|libc::SOCK_CLOEXEC,0)};
+        if fd<0 {return Err(io::Error::last_os_error());}
+        let socket=unsafe{std::net::UdpSocket::from_raw_fd(fd)};
+        let one: libc::c_int=1;
+        if unsafe{libc::setsockopt(fd,level,option,(&one as *const libc::c_int).cast(),std::mem::size_of_val(&one) as _)}!=0 {
+            return Err(io::Error::last_os_error());
+        }
+        let bound=match target {
+            SocketAddr::V4(v)=>{
+                let addr=libc::sockaddr_in {sin_family:family as _,sin_port:v.port().to_be(),
+                    sin_addr:libc::in_addr{s_addr:u32::from_ne_bytes(v.ip().octets())},sin_zero:[0;8]};
+                unsafe{libc::bind(fd,(&addr as *const libc::sockaddr_in).cast(),std::mem::size_of_val(&addr) as _)}
+            }
+            SocketAddr::V6(v)=>{
+                let addr=libc::sockaddr_in6 {sin6_family:family as _,sin6_port:v.port().to_be(),sin6_flowinfo:0,
+                    sin6_addr:libc::in6_addr{s6_addr:v.ip().octets()},sin6_scope_id:v.scope_id()};
+                unsafe{libc::bind(fd,(&addr as *const libc::sockaddr_in6).cast(),std::mem::size_of_val(&addr) as _)}
+            }
+        };
+        if bound!=0{return Err(io::Error::last_os_error());}
+        UdpSocket::from_std(socket)
+    }
+
     pub struct Ingress {
         listener: TcpListener,
+        udp_sockets: Vec<Arc<UdpIngress>>,
         ip: IpAddr,
         prefix: String,
         table: String,
@@ -59,7 +113,7 @@ mod linux {
     }
 
     impl Ingress {
-        pub fn bind(ip: IpAddr) -> io::Result<Self> {
+        pub fn bind(ip: IpAddr, udp_ports: &BTreeSet<u16>) -> io::Result<Self> {
             if !valid_virtual_ip(ip) { return Err(io::Error::other("invalid virtual IP")); }
             let configured = match std::env::var("APEIRON_INGRESS_INTERFACES") {
                 Ok(value) => value,
@@ -79,8 +133,12 @@ mod linux {
             socket.bind(SocketAddr::new(loopback, 0))?;
             let listener = socket.listen(1024)?;
             let port = listener.local_addr()?.port();
+            let udp_sockets=udp_ports.iter().map(|&port| {
+                let target=SocketAddr::new(ip,port);
+                Ok(Arc::new(UdpIngress{target,socket:udp_bind(target)?}))
+            }).collect::<io::Result<Vec<_>>>()?;
             let mut ingress = Self {
-                listener, ip, prefix: format!("{ip}/{bits}"),
+                listener, udp_sockets, ip, prefix: format!("{ip}/{bits}"),
                 table: format!("qtcp_l4_{}_{}", std::process::id(), NEXT_TABLE.fetch_add(1, Ordering::Relaxed)),
                 route_installed: false, nft_installed: false,
             };
@@ -92,16 +150,24 @@ mod linux {
             if !route_check.status.success() || !route_check.stdout.is_empty() {
                 return Err(io::Error::other(format!("virtual IP already local or route check failed: {addr}")));
             }
-            // Installing the exact route before the rule is fail-closed:
-            // an intercepted destination cannot escape over a WAN route.
+            // Install scoped filtering before publishing the local route.
+            // UDP sockets bind the exact virtual IP/port: never expose them
+            // to an unselected ingress interface or a non-ACL port.
+            let mut rules=format!("add table {family} {table}\nadd chain {family} {table} intercept {{ type filter hook prerouting priority -150; policy accept; }}\nadd rule {family} {table} intercept iifname {inputs} {family} daddr {addr} meta l4proto tcp tproxy to {endpoint} accept\n",
+                table=ingress.table, endpoint=SocketAddr::new(loopback, port));
+            if !udp_ports.is_empty() {
+                let ports=udp_ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+                rules.push_str(&format!("add rule {family} {table} intercept iifname {inputs} {family} daddr {addr} udp dport {{ {ports} }} accept\n",table=ingress.table));
+            }
+            rules.push_str(&format!("add rule {family} {table} intercept {family} daddr {addr} meta l4proto udp drop\n",table=ingress.table));
+            nft(&rules)?;
+            ingress.nft_installed = true;
             command("ip", &[if ip.is_ipv4() {"-4"} else {"-6"}, "route", "add", "local", &ingress.prefix, "dev", "lo", "src", &source, "table", "main"])?;
             ingress.route_installed = true;
-            nft(&format!("add table {family} {table}\nadd chain {family} {table} intercept {{ type filter hook prerouting priority -150; policy accept; }}\nadd rule {family} {table} intercept iifname {inputs} {family} daddr {addr} meta l4proto tcp tproxy to {endpoint} accept\n",
-                table=ingress.table, endpoint=SocketAddr::new(loopback, port)))?;
-            ingress.nft_installed = true;
             Ok(ingress)
         }
 
+        pub fn udp_sockets(&self) -> Vec<Arc<UdpIngress>> {self.udp_sockets.clone()}
         pub async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
             loop {
                 let (stream, _) = self.listener.accept().await?;
