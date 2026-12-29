@@ -191,7 +191,7 @@ onUnmounted(()=>{window.removeEventListener('keydown',keydown);clearTimeout(toas
       <label>{{formReports.length?'自定义地址（可选）':'连接地址'}}<textarea v-model="form.addressesText" :rows="formReports.length?2:3" placeholder="每行一个 IP 或域名"></textarea><small>未选择或填写地址时仅主动连接。</small></label>
       <div class="form-grid"><label>隧道监听端口<input v-model.number="form.listen_port" type="number" min="1" max="65535" :disabled="!formAddresses.length" :required="!!formAddresses.length" placeholder="41000"></label><label>隧道协议<select v-model="form.protocol"><option value="h2">H2（多路复用）</option><option value="tcp">TCP（独立连接）</option></select></label></div>
       <label>虚拟地址<input v-model="form.virtual_ip" placeholder="节点批准后自动分配"></label>
-      <label>公钥指纹<input class="mono" v-model="form.fingerprint" :disabled="modal.item?.registration!=='manual'" placeholder="SHA256:…" maxlength="100"><small>只录入公开指纹，不需要私钥。</small></label>
+      <label>公钥指纹<input class="mono" v-model="form.fingerprint" :disabled="modal.item?.registration!=='manual'" placeholder="SHA512:…" maxlength="100"><small>只录入公开指纹，不需要私钥。</small></label>
      </template>
      <template v-else-if="modal.kind==='acl'">
        <div class="batch-picker" v-for="group in aclGroups" :key="group.field">

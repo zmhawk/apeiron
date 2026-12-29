@@ -162,3 +162,25 @@ func TestControllerIdentityUsesIndependentPersistentMLDSASeed(t *testing.T) {
 		t.Fatal("legacy identity unexpectedly overwritten")
 	}
 }
+
+func TestSHA512Fingerprint(t *testing.T) {
+	const want = "SHA512:3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw"
+	if got := fingerprintOf([]byte("abc")); got != want {
+		t.Fatalf("fingerprint: %s", got)
+	}
+	for _, tc := range []struct {
+		fp    string
+		valid bool
+	}{
+		{want, true},
+		{"SHA256:" + raw64.EncodeToString(make([]byte, 32)), false},
+		{"SHA512:" + raw64.EncodeToString(make([]byte, 32)), false},
+		{want + "=", false},
+		{want[:20] + "\n" + want[20:], false},
+	} {
+		n := Node{Name: "node", Protocol: "h2", Fingerprint: tc.fp}
+		if (n.validate() == nil) != tc.valid {
+			t.Fatalf("validation: %s", tc.fp)
+		}
+	}
+}

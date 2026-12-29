@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/mldsa"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
@@ -63,8 +63,8 @@ func managedIdentity(db *sql.DB) (*mldsa.PrivateKey, error) {
 	return mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)
 }
 func fingerprintOf(spki []byte) string {
-	h := sha256.Sum256(spki)
-	return "SHA256:" + raw64.EncodeToString(h[:])
+	h := sha512.Sum512(spki)
+	return "SHA512:" + raw64.EncodeToString(h[:])
 }
 func controllerFingerprint(key *mldsa.PrivateKey) string {
 	spki, _ := x509.MarshalPKIXPublicKey(key.Public())

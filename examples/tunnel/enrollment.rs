@@ -120,15 +120,9 @@ fn controller_base(input: &str) -> Result<(String, String), Error> {
     }
     let pin = u
         .fragment()
-        .ok_or("controller URL requires #SHA256:... signing-key fingerprint")?
+        .ok_or("controller URL requires #SHA512:... signing-key fingerprint")?
         .to_owned();
-    let raw = STANDARD_NO_PAD.decode(
-        pin.strip_prefix("SHA256:")
-            .ok_or("invalid controller fingerprint")?,
-    )?;
-    if raw.len() != 32 {
-        return Err("invalid controller fingerprint".into());
-    }
+    Fingerprint::parse(&pin).map_err(|_| "invalid controller fingerprint")?;
     u.set_fragment(None);
     Ok((u.as_str().trim_end_matches('/').to_owned(), pin))
 }

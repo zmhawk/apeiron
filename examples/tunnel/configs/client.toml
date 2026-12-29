@@ -14,6 +14,6 @@ virtual_ip = "10.250.0.2"
 # udp_ports = [53] # 可选，与服务端 UDP ACL 一致
 
 [peers.server.tls]
-server_fingerprint = "SHA256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM" # 替换为服务端实际公钥指纹
+server_fingerprint = "SHA512:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw" # 替换为服务端实际公钥指纹
 
 # 启动后直接使用 ssh user@10.250.0.2 或访问 10.250.0.2:443。

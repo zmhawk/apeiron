@@ -235,12 +235,12 @@ func (n *Node) validate() error {
 	}
 	n.Fingerprint = strings.TrimSpace(n.Fingerprint)
 	if n.Fingerprint != "" {
-		if !strings.HasPrefix(n.Fingerprint, "SHA256:") {
-			return errors.New("公钥指纹应为 SHA256:… 格式")
+		if !strings.HasPrefix(n.Fingerprint, "SHA512:") {
+			return errors.New("公钥指纹应为 SHA512:… 格式")
 		}
-		decoded, e := base64.RawStdEncoding.Strict().DecodeString(strings.TrimPrefix(n.Fingerprint, "SHA256:"))
-		if e != nil || len(decoded) != 32 {
-			return errors.New("公钥指纹应为 32 字节 SHA-256 的无填充 Base64")
+		decoded, e := base64.RawStdEncoding.Strict().DecodeString(strings.TrimPrefix(n.Fingerprint, "SHA512:"))
+		if e != nil || len(decoded) != 64 || "SHA512:"+base64.RawStdEncoding.EncodeToString(decoded) != n.Fingerprint {
+			return errors.New("公钥指纹应为 64 字节 SHA-512 的无填充 Base64")
 		}
 	}
 	return nil

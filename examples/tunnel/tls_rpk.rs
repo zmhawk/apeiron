@@ -1,4 +1,4 @@
-//! TLS 1.3 RFC 7250 raw public keys, pinned by SHA-256 of DER SPKI.
+//! TLS 1.3 RFC 7250 raw public keys, pinned by SHA-512 of DER SPKI.
 //! Pins authorize identities; rustls verifies the signed handshake transcript.
 use super::{key, provider, Error, TlsConfig};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
@@ -26,27 +26,27 @@ pub(crate) fn is_mldsa87_spki(spki: &[u8]) -> bool {
     spki.len() == ML_DSA_87_SPKI_PREFIX.len() + 2592 && spki.starts_with(ML_DSA_87_SPKI_PREFIX)
 }
 
-/// Standard SHA-256 base64 fingerprint of the DER-encoded SubjectPublicKeyInfo.
+/// Standard SHA-512 base64 fingerprint of the DER-encoded SubjectPublicKeyInfo.
 /// This is not the fingerprint of an X.509 certificate or SSH wire-format blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Fingerprint([u8; 32]);
+pub struct Fingerprint([u8; 64]);
 
 impl Fingerprint {
     pub(crate) fn from_spki(spki: &[u8]) -> Self {
-        Self(digest::digest(&digest::SHA256,spki).as_ref().try_into().unwrap())
+        Self(digest::digest(&digest::SHA512,spki).as_ref().try_into().unwrap())
     }
-    fn parse(s: &str) -> Result<Self, &'static str> {
-        let base64=s.strip_prefix("SHA256:").ok_or("expected SHA256:<base64 SPKI fingerprint>")?;
-        let bytes=STANDARD_NO_PAD.decode(base64).map_err(|_| "invalid SHA256 fingerprint base64")?;
-        let fp=Self(bytes.try_into().map_err(|_| "SHA256 fingerprint must contain 32 bytes")?);
+    pub(crate) fn parse(s: &str) -> Result<Self, &'static str> {
+        let base64=s.strip_prefix("SHA512:").ok_or("expected SHA512:<base64 SPKI fingerprint>")?;
+        let bytes=STANDARD_NO_PAD.decode(base64).map_err(|_| "invalid SHA512 fingerprint base64")?;
+        let fp=Self(bytes.try_into().map_err(|_| "SHA512 fingerprint must contain 64 bytes")?);
         // Reject ambiguous/non-canonical encodings.
-        if fp.to_string()!=s { return Err("non-canonical SHA256 fingerprint"); }
+        if fp.to_string()!=s { return Err("non-canonical SHA512 fingerprint"); }
         Ok(fp)
     }
 }
 impl fmt::Display for Fingerprint {
     fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
-        write!(f,"SHA256:{}",STANDARD_NO_PAD.encode(self.0))
+        write!(f,"SHA512:{}",STANDARD_NO_PAD.encode(self.0))
     }
 }
 impl<'de> Deserialize<'de> for Fingerprint {
@@ -330,10 +330,13 @@ mod tests {
     }
 
     #[test]
-    fn canonical_sha256_fingerprint_round_trip() {
+    fn canonical_sha512_fingerprint_round_trip() {
         let c=random_identity();let pin=fp(&c);
         assert_eq!(Fingerprint::parse(&pin.to_string()).unwrap(),pin);
-        assert!(Fingerprint::parse("SHA256:abc").is_err());
+        assert!(Fingerprint::parse("SHA512:abc").is_err());
+        assert!(Fingerprint::parse(&format!("SHA256:{}", STANDARD_NO_PAD.encode([0u8;32]))).is_err());
+        assert!(Fingerprint::parse(&format!("SHA512:{}", STANDARD_NO_PAD.encode([0u8;32]))).is_err());
+        assert_eq!(Fingerprint::from_spki(b"abc").to_string(), "SHA512:3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw");
         assert!(Fingerprint::parse(&format!("{pin}=")).is_err());
         assert!(Fingerprint::parse("md5:any").is_err());
     }

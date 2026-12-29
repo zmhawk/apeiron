@@ -46,7 +46,7 @@ func TestCatalogCRUD(t *testing.T) {
 	call("POST", "/api/nodes", n, 409)
 	call("POST", "/api/nodes", Node{Name: "Mac", Protocol: "h2"}, 201)
 	call("POST", "/api/nodes", Node{Name: "bad", Addresses: []string{"https://foo"}, ListenPort: 41000, Protocol: "tcp"}, 400)
-	call("POST", "/api/nodes", Node{Name: "bad-fp", Protocol: "h2", Fingerprint: "SHA256:bad"}, 400)
+	call("POST", "/api/nodes", Node{Name: "bad-fp", Protocol: "h2", Fingerprint: "SHA512:bad"}, 400)
 	call("DELETE", "/api/nodes/1", nil, 204)
 	call("DELETE", "/api/nodes/1", nil, 404)
 	n.Name = "MAC"

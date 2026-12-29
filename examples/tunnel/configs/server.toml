@@ -14,6 +14,6 @@ transparent = true
 
 # 允许此客户端访问本机回环地址的 SSH 和 HTTPS 端口。
 [clients.workstation]
-fingerprint = "SHA256:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE" # 替换为客户端实际公钥指纹
+fingerprint = "SHA512:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ" # 替换为客户端实际公钥指纹
 ports = [22, 443]
 # udp_ports = [53] # 可选，独立授权本机 UDP 端口

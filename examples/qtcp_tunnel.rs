@@ -664,7 +664,7 @@ mod linux {
             [flag, url, rest @ ..] if flag == "--controller" => return super::enrollment::run(url,rest).await,
             [flag, path] if flag == "-c" || flag == "--config" => Settings::load_all(Path::new(path))?,
             [flag] if flag == "-h" || flag == "--help" => {
-                println!("Usage: qtcp_tunnel -c config.toml\n       qtcp_tunnel --controller HTTPS_URL#SHA256:...\n       qtcp_tunnel keygen key.pem\n       qtcp_tunnel fingerprint key.pem\nSee examples/TUNNELS.md. The legacy positional invocation is still supported.");
+                println!("Usage: qtcp_tunnel -c config.toml\n       qtcp_tunnel --controller HTTPS_URL#SHA512:...\n       qtcp_tunnel keygen key.pem\n       qtcp_tunnel fingerprint key.pem\nSee examples/TUNNELS.md. The legacy positional invocation is still supported.");
                 return Ok(());
             }
             [] => Settings::load_all(Path::new("qtcp.toml"))?,

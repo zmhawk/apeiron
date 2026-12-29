@@ -13,7 +13,7 @@ cargo build --release --example qtcp_tunnel --features phy-linux-tcp,repair-fec
 启动 [Apeiron Web UI](tunnel/webui/README.md)，从面板复制节点注册命令，在各节点执行：
 
 ```sh
-sudo ./qtcp_tunnel --controller 'https://controller.example.com:19092#SHA256:...'
+sudo ./qtcp_tunnel --controller 'https://controller.example.com:19092#SHA512:...'
 ```
 
 节点主动注册，批准后拉取配置。在面板选择节点通信地址、配置来源节点、目标节点及 TCP/UDP 端口 ACL。面板统一分配虚拟 IP、管理密钥与配置。
@@ -41,7 +41,7 @@ sudo ./qtcp_tunnel -c client.toml
 
 ## 公钥指纹与客户端权限
 
-TLS 1.3 固定使用 X25519MLKEM768 混合后量子密钥交换，采用 ML-DSA-87 Raw Public Key 双向认证。首次启动自动生成或复用配置文件同目录的 ML-DSA-87 私钥 `qtcp.key`；使用 `qtcp_tunnel fingerprint qtcp.key` 查看公钥指纹。
+TLS 1.3 固定使用 X25519MLKEM768 混合后量子密钥交换，采用 ML-DSA-87 Raw Public Key 双向认证。首次启动自动生成或复用配置文件同目录的 ML-DSA-87 私钥 `qtcp.key`；使用 `qtcp_tunnel fingerprint qtcp.key` 查看 SHA-512 公钥指纹（DER SPKI 的无填充 Base64 摘要）。
 
 | 配置项 | 含义 |
 | --- | --- |

@@ -87,7 +87,7 @@ def main():
             print(ns(a,"python3","-c",UDP_CLIENT,target,"18090","B","allow",timeout=35),flush=True)
             cache=d/"A.key.controller-cache";previous=hashlib.sha256(cache.read_bytes()).hexdigest()
             # Wrong signing pin and ambiguous local/controller mode both fail.
-            bad=base+"#SHA256:"+"A"*43
+            bad=base+"#SHA512:"+"A"*86
             for args in ([tunnel,"--controller",bad,"--ca",ca,"--key",d/"A.key","--once"],[tunnel,"-c",d/"absent.toml","--controller",url]):
                 p=subprocess.run(["ip","netns","exec",a,*map(str,args)],capture_output=True,text=True)
                 assert p.returncode!=0,p.stdout
