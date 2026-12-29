@@ -10,7 +10,7 @@ import tempfile
 import tomllib
 import types
 import unittest
-from tunnel import easytier_configs, configs, fixture, quantile, reference_check, SCHEMA, CHUNK, duration_block, duration_serve, duration_receive, verify_duration_result, verify_matched_buffers
+from tunnel import configs, fixture, quantile, reference_check, SCHEMA, CHUNK, duration_block, duration_serve, duration_receive, verify_duration_result, verify_matched_buffers
 
 
 class BenchmarkProfileTests(unittest.TestCase):
@@ -64,27 +64,6 @@ class BenchmarkProfileTests(unittest.TestCase):
             self.assertEqual(client["peers"]["benchmark"]["virtual_ip"],"10.250.0.2")
             self.assertNotIn("services",server)
             self.assertNotIn("forwards",client)
-
-    def test_easytier_comparison_switches_only_outer_transport(self):
-        with tempfile.TemporaryDirectory() as path:
-            work=Path(path)
-            for side in ("server","client"):
-                (work/side).mkdir()
-            qtcp=types.SimpleNamespace(backend="et-qtcp")
-            easytier_configs(work,qtcp)
-            q=[tomllib.loads((work/side/"et.toml").read_text()) for side in ("server","client")]
-            self.assertEqual(q[0]["listeners"],["qtcp://192.0.2.2:41000"])
-            self.assertEqual(q[1]["listeners"],[])
-            self.assertEqual(q[1]["peer"],[{"uri":"qtcp://192.0.2.2:41000"}])
-            self.assertEqual(q[0]["network_identity"],q[1]["network_identity"])
-            self.assertFalse((work/"server"/"links.toml").exists())
-            easytier_configs(work,types.SimpleNamespace(backend="et-bbr"))
-            k=[tomllib.loads((work/side/"et.toml").read_text()) for side in ("server","client")]
-            self.assertEqual(k[0]["listeners"],["tcp://192.0.2.2:41000"])
-            self.assertEqual(k[1]["peer"],[{"uri":"tcp://192.0.2.2:41000"}])
-            for a,b in zip(q,k):
-                for key in ("ipv4","flags","secure_mode"):
-                    self.assertEqual(a[key],b[key])
 
     def test_reference_rejects_mismatched_profiles_or_environment(self):
         old={"schema":SCHEMA,"settings":{"profile":"production-defaults"},"environment":{"kernel":"test"},
@@ -187,83 +166,6 @@ class PairTests(unittest.TestCase):
         changed=copy.deepcopy(new)
         changed["benchmark_harness_sha256"]="unknown"
         self.assertFalse(compatible_reference_provenance(changed,old))
-
-    def test_pair_easytier_only_identical_overlay_and_real_outer_bbr(self):
-        import json
-        from compare import paired
-        base=Path(__file__).resolve().parents[2]/"docs"/"benchmarks"/"fec-send-cohort"
-        q=json.loads((base/"fixed.json").read_text())
-        q["settings"].update(backend="et-qtcp", rate_mbps="auto", profile="easytier-auto",
-                             protocol="EasyTier virtual IPv4 TCP",tls="EasyTier secure mode and encryption",
-                             easytier_upstream="pinned",inner_tcp_cc="cubic",diagnostics="QTCP_TX_STATS=1")
-        q["benchmark_harness_sha256"]="same-test"
-        for r in q["runs"]:
-            r.update(et_virtual_links=[{"mtu":1352,"txqlen":500,"qdisc":"fq_codel"}]*2,
-                     et_virtual_mtu=[1352,1352], et_tun_stats={"1":{},"2":{}},
-                     comparison_memory_pressure=False)
-        k=copy.deepcopy(q)
-        k["settings"]["backend"]="et-bbr"
-        check=q["settings"]["matched_buffers"]
-        state=f"ESTAB 0 0 skmem:(r0,rb{2*check['rx_bytes']},t0,tb{2*check['tx_bytes']}) bbr wscale:14,14"
-        for r in k["runs"]:
-            r.update(et_tcp_initial=[state,state],et_tcp_final=[state,state],et_tcp_cc="bbr")
-        self.assertEqual(len(paired(q,k)),3)
-        q["settings"]["easytier_patch_sha256"]="a"*64
-        with self.assertRaises(ValueError):paired(q,k)
-        k["settings"]["easytier_patch_sha256"]="b"*64
-        with self.assertRaises(ValueError):paired(q,k)
-        k["settings"]["easytier_patch_sha256"]="a"*64
-        self.assertEqual(len(paired(q,k)),3)
-        k["runs"][0]["et_virtual_links"][0]["txqlen"]=4096
-        with self.assertRaises(ValueError):paired(q,k)
-        k=copy.deepcopy(q)
-        k["settings"]["backend"]="et-cubic-smoke"
-        with self.assertRaises(ValueError):paired(q,k)
-
-    def test_bbr_inner_profile_requires_observed_cc_and_audited_runner(self):
-        import json
-        from compare import paired, compatible_reference_provenance
-        base=Path(__file__).resolve().parents[2]/"docs"/"benchmarks"/"easytier-patch-long"
-        q=json.loads((base/"qtcp.json").read_text())
-        k=json.loads((base/"bbr.json").read_text())
-        for d in (q,k):
-            d["settings"].update(inner_tcp_cc="bbr",diagnostic_inner_flows=1,diagnostic_outer_mode="auto")
-            for r in d["runs"]:
-                wire=r["forward_impairment"]
-                # Exercise the validator with synthetic valid wire and CC
-                # evidence without altering any historical fixture file.
-                wire.update(bytes=1400*wire["packets"])
-                r["netdev_stats"]["router2_ingress"]["rx"]["packets"]=wire["packets"]+wire["drops"]
-                r["et_inner_tcp_cc"]={"tx":"bbr","rx":"bbr"}
-        q["benchmark_harness_sha256"]="42aa3ea9b28ef30b442f27e17ab8bbe11d9e28eb90a938415c8aca80be39a91b"
-        k["benchmark_harness_sha256"]="0826ddb2907563fee775a273443d68f8365d087cc7b9007a47eb9dbf3a8416fb"
-        self.assertTrue(compatible_reference_provenance(q,k))
-        self.assertEqual(len(paired(q,k)),3)
-        wrong=copy.deepcopy(k);wrong["runs"][0]["et_inner_tcp_cc"]["tx"]="cubic"
-        with self.assertRaises(ValueError):paired(q,wrong)
-        wrong=copy.deepcopy(k);wrong["settings"]["diagnostic_inner_flows"]=2
-        with self.assertRaises(ValueError):paired(q,wrong)
-        wrong=copy.deepcopy(k);wrong["benchmark_harness_sha256"]="different"
-        self.assertFalse(compatible_reference_provenance(q,wrong))
-        wrong=copy.deepcopy(k);wrong["binary_sha256"]="different"
-        self.assertFalse(compatible_reference_provenance(q,wrong))
-        full=k.pop("benchmark_harness_sha256")
-        prefix="ce3542e22712c662ba696d9cac9ac57ea783d806e736167a3ad8e807dacdc1ed"
-        k["benchmark_harnesses"]=[full,prefix]
-        for r in k["runs"]:
-            r["benchmark_harness_sha256"]=full if r["case"]=="clean" else prefix
-            if r["case"]!="clean":
-                r.update(verification_scope="measurement_prefix",drain_completed=False)
-                r["verified_bytes"]-=r["duration"]["drain_bytes"]
-                r["duration"]["drain_bytes"]=0
-        self.assertEqual(len(paired(q,k)),3)
-        invalid=copy.deepcopy(k)
-        run=next(r for r in invalid["runs"] if r["case"]!="clean")
-        run["drain_completed"]=True
-        with self.assertRaises(RuntimeError):paired(q,invalid)
-        invalid=copy.deepcopy(k)
-        next(r for r in invalid["runs"] if r["case"]!="clean")["benchmark_harness_sha256"]="unapproved"
-        self.assertFalse(compatible_reference_provenance(q,invalid))
 
     def test_pair_only_identical_raw_profiles(self):
         from compare import paired, chart

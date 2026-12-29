@@ -63,20 +63,3 @@ python3 tools/benchmark/compare_layers.py /tmp/{bbr,qtcp,tcp,h2}.json --svg /tmp
 ```
 
 图表按每个链路条件的两轮实收均值展示；三个 qtcp 入口必须来自同一源码版本，Linux BBR 使用相同容量、系统与测试入口。TCP/H2 隧道的本地转发和 TLS 开销计入有效实收，不把裸协议与隧道视为相同功能。
-
-## EasyTier 自动探速对照
-
-同一固定上游版本及补丁、同一个 EasyTier 可执行文件、同一虚拟网卡与 Noise 认证加密配置，仅切换外层传输。实际负载通过虚拟 IPv4 地址 `10.77.0.1` 传输；两组内层 TCP 均使用 BBR，外层分别为默认 qtcp Smart Brutal 和 Linux BBR。Linux 的发送与接收缓存名义上限与二进制报告的 qtcp 默认一致，在隔离 netns 内核验实际双倍计账；不调整宿主配置、TUN 队列或 qtcp 调优。记录 TUN MTU、队列长度、qdisc、内外层 TCP 内存压力与 TUN/ET 接收发送丢包，拒绝不匹配条件。原生 CUBIC 仅供短时路径验收，不计入正式 BBR 对比。 测量截止时逐字节核验已交付的数据（含最后未满的数据块），预热及测量窗口之外的排空不计入吞吐。
-
-```bash
-cd examples/easytier
-./build.sh
-cd ../..
-sudo python3 tools/benchmark/tunnel.py --backend et-qtcp --rate auto --bottleneck 1000 \
-  --binary examples/easytier/target/release/qtcp-easytier --output /tmp/et-qtcp.json
-sudo python3 tools/benchmark/tunnel.py --backend et-bbr --rate auto --bottleneck 1000 \
-  --binary examples/easytier/target/release/qtcp-easytier --output /tmp/et-bbr.json
-python3 tools/benchmark/compare.py /tmp/et-qtcp.json /tmp/et-bbr.json --svg /tmp/et-auto.svg
-```
-
-BBR 模块需由操作者预先启用，测试脚本不加载内核模块。

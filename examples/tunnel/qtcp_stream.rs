@@ -1050,7 +1050,7 @@ fn build_reactor(
     #[cfg(target_os = "linux")]
     {
     if tuning.configured_fec() { dev.enable_ingress_sack_union(); }
-    // All hosted entry points use the endpoint policy, including EasyTier.
+    // All hosted entry points use the endpoint policy.
     // An unscoped listener keeps its original all-interface receive socket;
     // try one transmit interface and route-check every concrete peer.
     let native_interface = if interface.is_empty() {
