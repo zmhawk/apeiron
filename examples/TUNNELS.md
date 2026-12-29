@@ -32,16 +32,6 @@ sudo ./qtcp_tunnel -c client.toml
 
 无参数读取当前目录的 `qtcp.toml`。程序角色由配置决定，不是两个不同程序。同一个文件可以同时具有服务端和客户端能力。
 
-## 控制中心注册
-
-```sh
-qtcp_tunnel --controller https://controller.example.com
-```
-
-注册模式自动生成或复用当前目录的 `qtcp.key`，使用主机名和 Ed25519 公钥身份向控制中心上报。可使用 `--key` 指定现有身份、`--name` 修改节点名、重复 `--address` 指定实际隧道地址，以及 `--port` 和 `--protocol` 指定入口。HTTP 仅允许 Tailnet IPv4 或回环，其他控制中心使用 HTTPS。
-
-首次注册需面板审批；后续自动上报。此模式当前仅负责节点注册和心跳，不启动数据面或下发配置。
-
 ## 平级配置模型
 
 | 配置表 | 作用 |

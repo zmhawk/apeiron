@@ -56,9 +56,6 @@ mod tuning;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tunnel/tls_config.rs"]
 mod tls_config;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "tunnel/enrollment.rs"]
-mod enrollment;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> { linux::run() }
@@ -529,10 +526,9 @@ mod linux {
             }
             [command,path] if command=="keygen" => {println!("{}",super::tls_config::generate_key(path)?);return Ok(());}
             [command,path] if command=="fingerprint" => {println!("{}",super::tls_config::fingerprint_file(path)?);return Ok(());}
-            [flag, url, rest @ ..] if flag == "--controller" => return super::enrollment::run(url, rest).await,
             [flag, path] if flag == "-c" || flag == "--config" => Settings::load_all(Path::new(path))?,
             [flag] if flag == "-h" || flag == "--help" => {
-                println!("Usage: qtcp_tunnel -c config.toml\n       qtcp_tunnel keygen key.pem\n       qtcp_tunnel fingerprint key.pem\n       qtcp_tunnel --controller URL [--name NAME] [--key KEY] [--address IP_OR_DNS] [--port PORT] [--protocol h2|tcp] [--once]\nSee examples/TUNNELS.md. The legacy positional invocation is still supported.");
+                println!("Usage: qtcp_tunnel -c config.toml\n       qtcp_tunnel keygen key.pem\n       qtcp_tunnel fingerprint key.pem\nSee examples/TUNNELS.md. The legacy positional invocation is still supported.");
                 return Ok(());
             }
             [] => Settings::load_all(Path::new("qtcp.toml"))?,
