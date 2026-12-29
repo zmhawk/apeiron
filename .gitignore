@@ -8,3 +8,5 @@ Cargo.lock
 # Local tunnel identity (never commit private keys).
 qtcp.key
 .qtcp-key-*.tmp
+
+__pycache__

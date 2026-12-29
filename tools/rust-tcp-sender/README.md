@@ -14,8 +14,7 @@ not duplicate them. This is a test-only sender for isolated Linux fixtures,
 not a production application or a claim of kernel throughput parity.
 
 On Linux: `cargo build --locked --release --manifest-path tools/rust-tcp-sender/Cargo.toml`.
-For the existing Mac cross-build workflow, with the musl Rust target
-installed, use `bash tools/rust-tcp-sender/build.sh /absolute/path/to/sender`.
+For the existing Mac cross-build workflow, with Python 3, Zig, cargo-zigbuild and the musl Rust target installed, use `bash tools/rust-tcp-sender/build.sh /absolute/path/to/sender`. The script reuses the `qtcp-sender` subdirectory of Cargo’s configured target directory across invocations. Builds sharing this cache are serialized through the output copy.
 
 Integration verification: macOS library/test targets (736 passed), minimal
 no-std IPv4/TCP check, and Linux examples/test build plus 735 Linux library
