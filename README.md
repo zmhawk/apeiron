@@ -1,8 +1,8 @@
 # Apeiron
 
-**一个用 Rust 编写的高性能用户态隧道与组网工具，面向双端受控的连接，尤其适合高 RTT、丢包和带宽波动明显的链路，追求高吞吐、低延迟。**
+**一个用 Rust 编写的高性能用户态 TCP 协议栈，面向双端受控的隧道、组网与端口转发，尤其适合高 RTT、丢包和带宽波动明显的链路，追求高吞吐、低延迟。**
 
-当前 TCP 数据面基于 [smoltcp](https://github.com/smoltcp-rs/smoltcp)，目标是提高有效吞吐，减少有序交付的长停顿。
+基于 [smoltcp](https://github.com/smoltcp-rs/smoltcp)，目标是提高有效吞吐，减少有序交付的长停顿。
 
 ## 核心设计
 
