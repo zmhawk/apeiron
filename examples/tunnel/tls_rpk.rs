@@ -349,8 +349,8 @@ mod tests {
             let server=accept_config(provider(),b.clone(),BTreeSet::from([fp(&a)]),h2).unwrap();
             let (c,s)=handshake(client,server).await;
             let mut c=c.unwrap();let mut s=s.unwrap();
-            assert_eq!(c.get_ref().1.negotiated_key_exchange_group().unwrap().name(),rustls::NamedGroup::X25519MLKEM768);
-            assert_eq!(s.get_ref().1.negotiated_key_exchange_group().unwrap().name(),rustls::NamedGroup::X25519MLKEM768);
+            assert_eq!(c.get_ref().1.negotiated_key_exchange_group().unwrap().name(),rustls::NamedGroup::secp384r1MLKEM1024);
+            assert_eq!(s.get_ref().1.negotiated_key_exchange_group().unwrap().name(),rustls::NamedGroup::secp384r1MLKEM1024);
             assert_eq!(c.get_ref().1.peer_certificates().unwrap()[0],b.cert[0]);
             assert_eq!(s.get_ref().1.peer_certificates().unwrap()[0],a.cert[0]);
             assert_eq!(c.get_ref().1.alpn_protocol(),h2.then_some(b"h2".as_slice()));
@@ -371,16 +371,22 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn hybrid_key_exchange_rejects_classical_only_peers() {
+    async fn hybrid_key_exchange_rejects_every_other_group() {
         let a=random_identity();let b=random_identity();
-        let mut classical=crypto::aws_lc_rs::default_provider();
-        classical.kx_groups=vec![crypto::aws_lc_rs::kx_group::X25519,
-            crypto::aws_lc_rs::kx_group::SECP256R1,crypto::aws_lc_rs::kx_group::SECP384R1];
-        let classical=Arc::new(classical);
-        for (client_provider,server_provider) in [(provider(),classical.clone()),(classical.clone(),provider())] {
-            let (c,s)=handshake(dial_config(client_provider,a.clone(),fp(&b),false).unwrap(),
-                accept_config(server_provider,b.clone(),BTreeSet::from([fp(&a)]),false).unwrap()).await;
-            assert!(c.is_err()&&s.is_err(),"classical-only key exchange must fail");
+        // Use the same signing policy and identities; only key exchange differs.
+        for groups in [
+            vec![crypto::aws_lc_rs::kx_group::X25519,crypto::aws_lc_rs::kx_group::SECP256R1,crypto::aws_lc_rs::kx_group::SECP384R1],
+            vec![crypto::aws_lc_rs::kx_group::X25519MLKEM768,crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768],
+            vec![crypto::aws_lc_rs::kx_group::MLKEM1024,crypto::aws_lc_rs::kx_group::MLKEM768],
+        ] {
+            let mut other=(*provider()).clone();
+            other.kx_groups=groups;
+            let other=Arc::new(other);
+            for (client_provider,server_provider) in [(provider(),other.clone()),(other.clone(),provider())] {
+                let (c,s)=handshake(dial_config(client_provider,a.clone(),fp(&b),false).unwrap(),
+                    accept_config(server_provider,b.clone(),BTreeSet::from([fp(&a)]),false).unwrap()).await;
+                assert!(c.is_err()&&s.is_err(),"non-P384/ML-KEM-1024 group must fail");
+            }
         }
     }
     #[tokio::test]
