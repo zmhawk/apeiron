@@ -2,8 +2,7 @@ package main
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"crypto/x509"
 	"encoding/json"
 	"net/http/httptest"
@@ -43,7 +42,7 @@ func TestManagedPull(t *testing.T) {
 	}
 	type actor struct {
 		pub  []byte
-		priv ed25519.PrivateKey
+		priv *mldsa.PrivateKey
 		fp   string
 	}
 	actors := []actor{}
@@ -51,11 +50,15 @@ func TestManagedPull(t *testing.T) {
 		var c challengeResponse
 		json.Unmarshal(call("POST", "/api/enrollment/challenge", map[string]any{}, 200, true).Body.Bytes(), &c)
 		nonce, _ := raw64.DecodeString(c.Nonce)
-		return enrollmentProof{c.Nonce, raw64.EncodeToString(who.pub), raw64.EncodeToString(data), raw64.EncodeToString(ed25519.Sign(who.priv, append(append([]byte(domain), nonce...), data...)))}
+		sig, err := who.priv.Sign(nil, append(append([]byte(domain), nonce...), data...), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return enrollmentProof{c.Nonce, raw64.EncodeToString(who.pub), raw64.EncodeToString(data), raw64.EncodeToString(sig)}
 	}
 	for _, name := range []string{"a", "b", "c"} {
-		p, k, _ := ed25519.GenerateKey(rand.Reader)
-		spki, _ := x509.MarshalPKIXPublicKey(p)
+		k, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+		spki, _ := x509.MarshalPKIXPublicKey(k.Public())
 		who := actor{spki, k, fingerprintOf(spki)}
 		actors = append(actors, who)
 		md, _ := json.Marshal(enrollmentPayload{Name: name, Addresses: []string{"192.0.2." + string(rune('1'+len(actors)))}, ListenPort: 41000, Protocol: "h2"})
@@ -69,7 +72,7 @@ func TestManagedPull(t *testing.T) {
 		data, _ := raw64.DecodeString(s.Payload)
 		sig, _ := raw64.DecodeString(s.Signature)
 		pub, _ := raw64.DecodeString(s.PublicKey)
-		if !ed25519.Verify(key.Public().(ed25519.PublicKey), append([]byte(configDomain), data...), sig) || fingerprintOf(pub) != controllerFingerprint(key) {
+		if mldsa.Verify(key.PublicKey(), append([]byte(configDomain), data...), sig, nil) != nil || fingerprintOf(pub) != controllerFingerprint(key) {
 			t.Fatal("bad signature")
 		}
 		var p managedConfig
@@ -127,5 +130,35 @@ func TestManagedListenerFamilyUsesSelectedAddresses(t *testing.T) {
 		if got := listenerFamily(Node{Addresses: tc.addresses, ReportedAddresses: []string{"192.0.2.1", "2001:db8::1"}}); got != tc.expected {
 			t.Fatalf("selected %v: got %q want %q", tc.addresses, got, tc.expected)
 		}
+	}
+}
+
+func TestControllerIdentityUsesIndependentPersistentMLDSASeed(t *testing.T) {
+	db, err := openDB(filepath.Join(t.TempDir(), "identity.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	legacy := bytes.Repeat([]byte{0x42}, mldsa.PrivateKeySize)
+	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS controller_identity(id INTEGER PRIMARY KEY,seed BLOB NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("INSERT INTO controller_identity(id,seed) VALUES(1,?)", legacy); err != nil {
+		t.Fatal(err)
+	}
+	first, err := managedIdentity(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := managedIdentity(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(first.Bytes(), legacy) || !first.PublicKey().Equal(second.PublicKey()) || first.PublicKey().Parameters() != mldsa.MLDSA87() {
+		t.Fatal("controller identity reused a classical seed or failed to persist")
+	}
+	var original []byte
+	if err = db.QueryRow("SELECT seed FROM controller_identity WHERE id=1").Scan(&original); err != nil || !bytes.Equal(original, legacy) {
+		t.Fatal("legacy identity unexpectedly overwritten")
 	}
 }

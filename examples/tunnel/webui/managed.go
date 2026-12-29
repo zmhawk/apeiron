@@ -3,7 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -16,8 +16,8 @@ import (
 	"sort"
 )
 
-const pullDomain = "qtcp-pull-v1\x00"
-const configDomain = "qtcp-config-v1\x00"
+const pullDomain = "apeiron-pull-v2\x00"
+const configDomain = "apeiron-config-v2\x00"
 
 type managedConfig struct {
 	Fingerprint string `json:"fingerprint"`
@@ -31,45 +31,46 @@ type signedConfig struct {
 	Signature string `json:"signature"`
 }
 
-func managedIdentity(db *sql.DB) (ed25519.PrivateKey, error) {
+func managedIdentity(db *sql.DB) (*mldsa.PrivateKey, error) {
 	tx, e := db.Begin()
 	if e != nil {
 		return nil, e
 	}
 	defer tx.Rollback()
-	if _, e = tx.Exec(`CREATE TABLE IF NOT EXISTS controller_identity(id INTEGER PRIMARY KEY CHECK(id=1),seed BLOB NOT NULL);
+	if _, e = tx.Exec(`CREATE TABLE IF NOT EXISTS controller_identity_mldsa87(id INTEGER PRIMARY KEY CHECK(id=1),seed BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS managed_fec(node_id INTEGER PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,key BLOB NOT NULL)`); e != nil {
 		return nil, e
 	}
 	var seed []byte
-	e = tx.QueryRow("SELECT seed FROM controller_identity WHERE id=1").Scan(&seed)
+	e = tx.QueryRow("SELECT seed FROM controller_identity_mldsa87 WHERE id=1").Scan(&seed)
 	if e == sql.ErrNoRows {
-		seed = make([]byte, 32)
-		if _, e = rand.Read(seed); e != nil {
-			return nil, e
+		key, err := mldsa.GenerateKey(mldsa.MLDSA87())
+		if err != nil {
+			return nil, err
 		}
-		_, e = tx.Exec("INSERT INTO controller_identity(id,seed) VALUES(1,?)", seed)
+		seed = key.Bytes()
+		_, e = tx.Exec("INSERT INTO controller_identity_mldsa87(id,seed) VALUES(1,?)", seed)
 	}
 	if e != nil {
 		return nil, e
 	}
-	if len(seed) != ed25519.SeedSize {
+	if len(seed) != mldsa.PrivateKeySize {
 		return nil, fmt.Errorf("invalid controller seed")
 	}
 	if e = tx.Commit(); e != nil {
 		return nil, e
 	}
-	return ed25519.NewKeyFromSeed(seed), nil
+	return mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)
 }
 func fingerprintOf(spki []byte) string {
 	h := sha256.Sum256(spki)
 	return "SHA256:" + raw64.EncodeToString(h[:])
 }
-func controllerFingerprint(key ed25519.PrivateKey) string {
+func controllerFingerprint(key *mldsa.PrivateKey) string {
 	spki, _ := x509.MarshalPKIXPublicKey(key.Public())
 	return fingerprintOf(spki)
 }
-func signConfig(key ed25519.PrivateKey, p managedConfig) (signedConfig, error) {
+func signConfig(key *mldsa.PrivateKey, p managedConfig) (signedConfig, error) {
 	data, e := json.Marshal(p)
 	if e != nil {
 		return signedConfig{}, e
@@ -78,7 +79,11 @@ func signConfig(key ed25519.PrivateKey, p managedConfig) (signedConfig, error) {
 	if e != nil {
 		return signedConfig{}, e
 	}
-	return signedConfig{raw64.EncodeToString(spki), raw64.EncodeToString(data), raw64.EncodeToString(ed25519.Sign(key, append([]byte(configDomain), data...)))}, nil
+	sig, e := key.Sign(nil, append([]byte(configDomain), data...), nil)
+	if e != nil {
+		return signedConfig{}, e
+	}
+	return signedConfig{raw64.EncodeToString(spki), raw64.EncodeToString(data), raw64.EncodeToString(sig)}, nil
 }
 func managedFEC(ctx context.Context, tx *sql.Tx, id int64) (string, error) {
 	var key []byte
@@ -260,7 +265,7 @@ func buildManagedConfig(ctx context.Context, tx *sql.Tx, self Node) (string, err
 	return b.String(), nil
 }
 func (a *app) pullConfig(w http.ResponseWriter, r *http.Request) {
-	if r.TLS == nil || len(a.controllerKey) != ed25519.PrivateKeySize {
+	if r.TLS == nil || a.controllerKey == nil {
 		fail(w, 403, "配置拉取需要 HTTPS")
 		return
 	}
@@ -274,19 +279,13 @@ func (a *app) pullConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	spki, e := raw64.DecodeString(proof.PublicKey)
-	if e != nil || len(spki) > 128 {
+	if e != nil {
 		fail(w, 400, "公钥无效")
 		return
 	}
-	pub, e := x509.ParsePKIXPublicKey(spki)
-	key, ok := pub.(ed25519.PublicKey)
-	if e != nil || !ok {
+	key, e := parseIdentitySPKI(spki)
+	if e != nil {
 		fail(w, 400, "公钥无效")
-		return
-	}
-	canonical, _ := x509.MarshalPKIXPublicKey(key)
-	if !bytes.Equal(spki, canonical) {
-		fail(w, 400, "公钥编码无效")
 		return
 	}
 	payload, e := raw64.DecodeString(proof.Payload)
@@ -295,7 +294,7 @@ func (a *app) pullConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sig, e := raw64.DecodeString(proof.Signature)
-	if e != nil || len(sig) != 64 || !ed25519.Verify(key, append(append([]byte(pullDomain), nonce...), payload...), sig) {
+	if e != nil || len(sig) != mldsa.MLDSA87().SignatureSize() || mldsa.Verify(key, append(append([]byte(pullDomain), nonce...), payload...), sig, nil) != nil {
 		fail(w, 401, "身份验证失败")
 		return
 	}

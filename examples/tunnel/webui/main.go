@@ -1,7 +1,7 @@
 package main
 
 import (
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/tls"
 	"database/sql"
 	"embed"
@@ -65,7 +65,7 @@ type Node struct {
 	VirtualIP          string   `json:"virtual_ip"`
 }
 type app struct {
-	controllerKey ed25519.PrivateKey
+	controllerKey *mldsa.PrivateKey
 	controllerURL string
 	db            *sql.DB
 	enrollMu      sync.Mutex
@@ -420,7 +420,7 @@ func (a *app) handler(allowedHost string) http.Handler {
 		if a.controllerURL != "" {
 			health["controller_url"] = a.controllerURL
 		}
-		if r.TLS != nil && len(a.controllerKey) == ed25519.PrivateKeySize {
+		if r.TLS != nil && a.controllerKey != nil {
 			health["controller_fingerprint"] = controllerFingerprint(a.controllerKey)
 		}
 		respond(w, 200, health)

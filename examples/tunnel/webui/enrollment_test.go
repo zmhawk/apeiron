@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/json"
@@ -36,12 +37,12 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 		}
 		return w.Body.Bytes()
 	}
-	pub, key, e := ed25519.GenerateKey(rand.Reader)
+	key, e := mldsa.GenerateKey(mldsa.MLDSA87())
 	if e != nil {
 		t.Fatal(e)
 	}
-	spki, _ := x509.MarshalPKIXPublicKey(pub)
-	makeProof := func(name string, port int, public []byte, key ed25519.PrivateKey, report ...string) enrollmentProof {
+	spki, _ := x509.MarshalPKIXPublicKey(key.Public())
+	makeProof := func(name string, port int, public []byte, key *mldsa.PrivateKey, report ...string) enrollmentProof {
 		var c challengeResponse
 		json.Unmarshal(call("POST", "/api/enrollment/challenge", map[string]any{}, 200, false), &c)
 		nonce, _ := raw64.DecodeString(c.Nonce)
@@ -51,7 +52,11 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 		b, _ := json.Marshal(enrollmentPayload{Name: name, Addresses: report, ListenPort: port, Protocol: "h2", Version: "test"})
 		signed := append([]byte(enrollmentDomain), nonce...)
 		signed = append(signed, b...)
-		return enrollmentProof{Nonce: c.Nonce, PublicKey: raw64.EncodeToString(public), Payload: raw64.EncodeToString(b), Signature: raw64.EncodeToString(ed25519.Sign(key, signed))}
+		sig, err := key.Sign(nil, signed, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return enrollmentProof{Nonce: c.Nonce, PublicKey: raw64.EncodeToString(public), Payload: raw64.EncodeToString(b), Signature: raw64.EncodeToString(sig)}
 	}
 	p := makeProof("RN", 41000, spki, key)
 	bad := p
@@ -113,8 +118,8 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 	}
 	// A different valid key with the same name gets a separate pending node,
 	// not the existing approved identity.
-	pub2, key2, _ := ed25519.GenerateKey(rand.Reader)
-	spki2, _ := x509.MarshalPKIXPublicKey(pub2)
+	key2, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	spki2, _ := x509.MarshalPKIXPublicKey(key2.Public())
 	var r3 enrollmentResponse
 	json.Unmarshal(call("POST", "/api/enrollment/register", makeProof("RN", 41000, spki2, key2), 200, false), &r3)
 	if r3.ID == r.ID || r3.Status != "pending" {
@@ -124,5 +129,36 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 	json.Unmarshal(call("POST", "/api/enrollment/register", makeProof("RN", 43000, spki, key), 200, false), &r2)
 	if r2.Status != "rejected" {
 		t.Fatal(r2)
+	}
+}
+
+func TestIdentityAlgorithmsStrict(t *testing.T) {
+	for _, params := range []mldsa.Parameters{mldsa.MLDSA44(), mldsa.MLDSA65(), mldsa.MLDSA87()} {
+		k, err := mldsa.GenerateKey(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spki, err := x509.MarshalPKIXPublicKey(k.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = parseIdentitySPKI(spki)
+		if (err == nil) != (params == mldsa.MLDSA87()) {
+			t.Fatalf("wrong acceptance %s: %v", params, err)
+		}
+		if _, err = parseIdentitySPKI(append(spki, 0)); err == nil {
+			t.Fatal("noncanonical trailing bytes accepted")
+		}
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseIdentitySPKI(spki); err == nil {
+		t.Fatal("classical identity accepted")
 	}
 }

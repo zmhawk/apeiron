@@ -12,7 +12,7 @@ use std::{
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
-const DOMAIN: &[u8] = b"qtcp-enroll-v1\0";
+const DOMAIN: &[u8] = b"apeiron-enroll-v2\0";
 
 #[derive(Serialize, Clone)]
 struct Metadata {
@@ -149,8 +149,8 @@ fn proof_data(
     signed.extend_from_slice(data);
     let signer = identity
         .key
-        .choose_scheme(&[SignatureScheme::ED25519])
-        .ok_or("enrollment requires the node's Ed25519 identity")?;
+        .choose_scheme(&[SignatureScheme::ML_DSA_87])
+        .ok_or("enrollment requires the node's ML-DSA-87 identity")?;
     let signature = signer.sign(&signed)?;
     let spki = identity.cert.first().ok_or("missing node SPKI")?;
     Ok(Proof {
@@ -200,8 +200,8 @@ fn register(
     Ok(registration)
 }
 
-const PULL_DOMAIN: &[u8] = b"qtcp-pull-v1\0";
-const CONFIG_DOMAIN: &[u8] = b"qtcp-config-v1\0";
+const PULL_DOMAIN: &[u8] = b"apeiron-pull-v2\0";
+const CONFIG_DOMAIN: &[u8] = b"apeiron-config-v2\0";
 #[derive(Serialize, Deserialize, Clone)]
 struct SignedConfig {
     public_key: String,
@@ -222,19 +222,16 @@ fn verify(
     nonce: Option<&str>,
 ) -> Result<ManagedConfig, Error> {
     let spki = STANDARD_NO_PAD.decode(&s.public_key)?;
-    const PREFIX: &[u8] = &[
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
-    if spki.len() != 44
-        || !spki.starts_with(PREFIX)
-        || Fingerprint::from_spki(&spki).to_string() != pin
-    {
+    if !rpk::is_mldsa87_spki(&spki) || Fingerprint::from_spki(&spki).to_string() != pin {
         return Err("controller signing identity mismatch".into());
     }
     let data = STANDARD_NO_PAD.decode(&s.payload)?;
     let sig = STANDARD_NO_PAD.decode(&s.signature)?;
+    if sig.len() != rpk::ML_DSA_87_SIGNATURE_BYTES {
+        return Err("invalid controller signature length".into());
+    }
     let signed = [CONFIG_DOMAIN, data.as_slice()].concat();
-    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, &spki[12..])
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_87, &spki)
         .verify(&signed, &sig)
         .map_err(|_| "controller signature verification failed")?;
     let p: ManagedConfig = serde_json::from_slice(&data)?;
@@ -429,26 +426,18 @@ mod tests {
     }
     #[test]
     fn signed_configuration_is_bound_to_controller_node_and_nonce() {
-        use aws_lc_rs::{
-            rand::SystemRandom,
-            signature::{Ed25519KeyPair, KeyPair},
-        };
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let spki = [
-            &[
-                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-            ][..],
-            pair.public_key().as_ref(),
-        ]
-        .concat();
+        use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_87_SIGNING, KeyPair};
+        let pair = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+        let spki = [rpk::ML_DSA_87_SPKI_PREFIX, pair.public_key().as_ref()].concat();
         let pin = Fingerprint::from_spki(&spki).to_string();
         let data = br#"{"fingerprint":"node","nonce":"nonce","status":"approved","config":""}"#;
-        let sig = pair.sign(&[CONFIG_DOMAIN, data].concat());
+        let mut signature=vec![0; rpk::ML_DSA_87_SIGNATURE_BYTES];
+        let n=pair.sign(&[CONFIG_DOMAIN, data].concat(), &mut signature).unwrap();
+        signature.truncate(n);
         let mut signed = SignedConfig {
             public_key: STANDARD_NO_PAD.encode(spki),
             payload: STANDARD_NO_PAD.encode(data),
-            signature: STANDARD_NO_PAD.encode(sig.as_ref()),
+            signature: STANDARD_NO_PAD.encode(&signature),
         };
         assert!(verify(&signed, &pin, "node", Some("nonce")).is_ok());
         assert!(verify(&signed, &pin, "node", None).is_ok());
@@ -458,6 +447,38 @@ mod tests {
         signed.payload = STANDARD_NO_PAD
             .encode(br#"{"fingerprint":"node","nonce":"nonce","status":"rejected","config":""}"#);
         assert!(verify(&signed, &pin, "node", None).is_err());
+    }
+
+    #[test]
+    fn signed_config_rejects_classical_or_lower_mldsa_even_with_matching_pin() {
+        use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_44_SIGNING};
+        let data=br#"{"fingerprint":"node","nonce":"nonce","status":"approved","config":""}"#;
+        let message=[CONFIG_DOMAIN,data].concat();
+        let ed=ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let ed=ring::signature::Ed25519KeyPair::from_pkcs8(ed.as_ref()).unwrap();
+        use ring::signature::KeyPair as _;
+        let old_spki=[&[0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0][..],ed.public_key().as_ref()].concat();
+        let old_sig=ed.sign(&message);
+        let signed=SignedConfig {
+            public_key: STANDARD_NO_PAD.encode(&old_spki),
+            payload: STANDARD_NO_PAD.encode(data),
+            signature: STANDARD_NO_PAD.encode(old_sig.as_ref()),
+        };
+        assert!(verify(&signed,&Fingerprint::from_spki(&old_spki).to_string(),"node",Some("nonce")).is_err());
+
+        let pair=PqdsaKeyPair::generate(&ML_DSA_44_SIGNING).unwrap();
+        let der=pair.to_pkcs8v1().unwrap();
+        let key=rustls::crypto::aws_lc_rs::default_provider().key_provider.load_private_key(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(der.as_ref().to_vec()).into()).unwrap();
+        let spki=key.public_key().unwrap();
+        let signer=key.choose_scheme(&[SignatureScheme::ML_DSA_44]).unwrap();
+        let sig=signer.sign(&message).unwrap();
+        let signed=SignedConfig {
+            public_key: STANDARD_NO_PAD.encode(spki.as_ref()),
+            payload: STANDARD_NO_PAD.encode(data),
+            signature: STANDARD_NO_PAD.encode(sig),
+        };
+        assert!(verify(&signed,&Fingerprint::from_spki(spki.as_ref()).to_string(),"node",None).is_err());
     }
 
     #[test]

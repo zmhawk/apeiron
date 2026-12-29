@@ -41,7 +41,7 @@ sudo ./qtcp_tunnel -c client.toml
 
 ## 公钥指纹与客户端权限
 
-TLS 1.3 固定使用 X25519MLKEM768 混合后量子密钥交换，默认采用 Raw Public Key 双向认证。首次启动自动生成或复用配置文件同目录的 Ed25519 私钥 `qtcp.key`；使用 `qtcp_tunnel fingerprint qtcp.key` 查看公钥指纹。
+TLS 1.3 固定使用 X25519MLKEM768 混合后量子密钥交换，采用 ML-DSA-87 Raw Public Key 双向认证。首次启动自动生成或复用配置文件同目录的 ML-DSA-87 私钥 `qtcp.key`；使用 `qtcp_tunnel fingerprint qtcp.key` 查看公钥指纹。
 
 | 配置项 | 含义 |
 | --- | --- |

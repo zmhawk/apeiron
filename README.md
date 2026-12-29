@@ -60,7 +60,7 @@ Apeiron 使用生产默认调优，对照采用相同缓冲区容量。每个工
 ## 使用
 
 - [Rust 库接入与配置](CONFIGURATION.md)
-- [Apeiron Tunnel 示例](examples/TUNNELS.md)：TCP 与 HTTP/2 CONNECT 隧道，支持透明虚拟 IP 的 TCP/UDP 访问，默认使用 TLS 1.3 混合后量子密钥交换与双向公钥认证。
+- [Apeiron Tunnel 示例](examples/TUNNELS.md)：TCP 与 HTTP/2 CONNECT 隧道，支持透明虚拟 IP 的 TCP/UDP 访问，默认使用 TLS 1.3 混合后量子密钥交换与 ML-DSA-87 双向公钥认证。
 - [Apeiron Web UI](examples/tunnel/webui/README.md)：集中管理节点与 TCP/UDP 端口 ACL。
 - [实验工具与复测](tools/rust-tcp-sender/README.md)
 

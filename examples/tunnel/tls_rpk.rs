@@ -2,7 +2,8 @@
 //! Pins authorize identities; rustls verifies the signed handshake transcript.
 use super::{key, provider, Error, TlsConfig};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
-use ring::{digest, rand::{SecureRandom, SystemRandom}, signature::Ed25519KeyPair};
+use ring::{digest, rand::{SecureRandom, SystemRandom}};
+use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_87_SIGNING};
 use rustls::{
     client::{danger::{ServerCertVerified, ServerCertVerifier, HandshakeSignatureValid}, AlwaysResolvesClientRawPublicKeys, Resumption},
     crypto::{self, CryptoProvider, WebPkiSupportedAlgorithms},
@@ -13,6 +14,17 @@ use rustls::{
 };
 use serde::{Deserialize, Deserializer};
 use std::{collections::BTreeSet, fmt, fs::{self, File, OpenOptions}, io::{self, BufReader, Write}, os::unix::fs::OpenOptionsExt, path::Path, sync::Arc};
+
+/// RFC 9881 DER SubjectPublicKeyInfo for id-ML-DSA-87. Parameters must be
+/// absent; the BIT STRING contains exactly 2,592 octets and no unused bits.
+pub(crate) const ML_DSA_87_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48,
+    0x01, 0x65, 0x03, 0x04, 0x03, 0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
+];
+pub(crate) const ML_DSA_87_SIGNATURE_BYTES: usize = 4627;
+pub(crate) fn is_mldsa87_spki(spki: &[u8]) -> bool {
+    spki.len() == ML_DSA_87_SPKI_PREFIX.len() + 2592 && spki.starts_with(ML_DSA_87_SPKI_PREFIX)
+}
 
 /// Standard SHA-256 base64 fingerprint of the DER-encoded SubjectPublicKeyInfo.
 /// This is not the fingerprint of an X.509 certificate or SSH wire-format blob.
@@ -46,6 +58,9 @@ impl<'de> Deserialize<'de> for Fingerprint {
 fn identity_from_key(provider:&CryptoProvider,path:&str)->Result<Arc<CertifiedKey>,Error>{
     let signing=provider.key_provider.load_private_key(key(path)?)?;
     let spki=signing.public_key().ok_or("private key provider cannot export public key")?;
+    if signing.choose_scheme(&[SignatureScheme::ML_DSA_87]).is_none() || !is_mldsa87_spki(spki.as_ref()) {
+        return Err("identity must be ML-DSA-87; generate a new identity and update trusted fingerprints".into());
+    }
     let raw=CertificateDer::from(spki.as_ref().to_vec());
     Ok(Arc::new(CertifiedKey::new(vec![raw],signing)))
 }
@@ -60,19 +75,23 @@ pub fn fingerprint_file(path:&str)->Result<Fingerprint,Error>{
     let public_keys=rustls_pemfile::public_keys(&mut BufReader::new(File::open(path)?))
         .collect::<Result<Vec<_>,_>>()?;
     match public_keys.as_slice() {
-        [spki]=>Ok(Fingerprint::from_spki(spki.as_ref())),
+        [spki] if is_mldsa87_spki(spki.as_ref()) => Ok(Fingerprint::from_spki(spki.as_ref())),
+        [_] => Err("identity public key must be ML-DSA-87".into()),
         []=>Ok(Fingerprint::from_spki(identity_from_key(&provider(),path)?.cert[0].as_ref())),
         _=>Err("expected exactly one PEM public key".into()),
     }
 }
 
-/// Generate a new Ed25519 key pair without overwriting an existing file.
+/// Generate a new ML-DSA-87 key pair without overwriting an existing file.
 /// Only the private key is stored; the public fingerprint may be shared.
 pub fn generate_key(path:&str)->Result<Fingerprint,Error>{
-    let pkcs8=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_|"Ed25519 key generation failed")?;
+    let pair=PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).map_err(|_|"ML-DSA-87 key generation failed")?;
+    let pkcs8=pair.to_pkcs8v1().map_err(|_|"ML-DSA-87 PKCS#8 encoding failed")?;
     let signing=provider().key_provider.load_private_key(
         rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()).into())?;
-    let fp=Fingerprint::from_spki(signing.public_key().ok_or("Ed25519 SPKI unavailable")?.as_ref());
+    let spki=signing.public_key().ok_or("ML-DSA-87 SPKI unavailable")?;
+    if !is_mldsa87_spki(spki.as_ref()) { return Err("invalid ML-DSA-87 SPKI".into()); }
+    let fp=Fingerprint::from_spki(spki.as_ref());
     // Publish the fully written key atomically, without replacement.
     // Parallel starts either publish their own identity or load the winner;
     // readers never see a partially written PEM at the identity path.
@@ -128,7 +147,9 @@ impl PinnedKeys {
         Self{pins,algorithms:provider.signature_verification_algorithms}
     }
     fn check(&self,key:&CertificateDer<'_>,intermediates:&[CertificateDer<'_>])->Result<(),rustls::Error>{
-        if !intermediates.is_empty(){return Err(CertificateError::BadEncoding.into());}
+        if !intermediates.is_empty() || !is_mldsa87_spki(key.as_ref()) {
+            return Err(CertificateError::BadEncoding.into());
+        }
         if !self.pins.contains(&Fingerprint::from_spki(key.as_ref())){
             return Err(CertificateError::UnknownIssuer.into());
         }
@@ -138,6 +159,9 @@ impl PinnedKeys {
         // No signature bypass: validate the TLS 1.3 CertificateVerify
         // using the actual pinned SPKI and the provider's algorithm table.
         self.check(key,&[])?;
+        if dss.scheme != SignatureScheme::ML_DSA_87 || dss.signature().len() != ML_DSA_87_SIGNATURE_BYTES {
+            return Err(CertificateError::BadSignature.into());
+        }
         crypto::verify_tls13_signature_with_raw_key(msg,&SubjectPublicKeyInfoDer::from(key.as_ref()),dss,&self.algorithms)
     }
     fn schemes(&self)->Vec<SignatureScheme>{self.algorithms.supported_schemes()}
@@ -228,8 +252,15 @@ mod tests {
 
     fn random_identity()->Arc<CertifiedKey>{
         let p=provider();
-        let der=Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let der=PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap().to_pkcs8v1().unwrap();
         let key=p.key_provider.load_private_key(rustls::pki_types::PrivatePkcs8KeyDer::from(der.as_ref().to_vec()).into()).unwrap();
+        let spki=CertificateDer::from(key.public_key().unwrap().as_ref().to_vec());
+        Arc::new(CertifiedKey::new(vec![spki],key))
+    }
+    fn ed25519_identity()->Arc<CertifiedKey>{
+        let der=ring::signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key=provider().key_provider.load_private_key(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(der.as_ref().to_vec()).into()).unwrap();
         let spki=CertificateDer::from(key.public_key().unwrap().as_ref().to_vec());
         Arc::new(CertifiedKey::new(vec![spki],key))
     }
@@ -267,6 +298,10 @@ mod tests {
         });
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777,0o600);
         let pin=fingerprint_file(key).unwrap();
+        let identity=identity_from_key(&provider(),key).unwrap();
+        assert!(is_mldsa87_spki(identity.cert[0].as_ref()));
+        assert_eq!(identity.key.choose_scheme(&[SignatureScheme::ML_DSA_87]).unwrap()
+            .sign(b"proof").unwrap().len(),ML_DSA_87_SIGNATURE_BYTES);
         ensure_key(key).unwrap();
         assert_eq!(fingerprint_file(key).unwrap(),pin);
         assert!(generate_key(key).is_err());
@@ -275,6 +310,23 @@ mod tests {
         ensure_key(key).unwrap();
         assert!(fingerprint_file(key).is_err());
         assert_eq!(fs::read(&path).unwrap(),b"invalid key");
+    }
+
+    #[test]
+    fn classical_identity_file_is_never_adopted_or_overwritten() {
+        let dir=TestDir::new();
+        let path=dir.0.join("old.key");
+        let der=ring::signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let pem=format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(der.as_ref()));
+        fs::write(&path,&pem).unwrap();
+        let path=path.to_str().unwrap();
+        ensure_key(path).unwrap(); // existing file must never be replaced
+        assert!(identity_from_key(&provider(),path).is_err());
+        assert!(fingerprint_file(path).is_err());
+        assert!(generate_key(path).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(),pem);
+        assert_eq!(provider().signature_verification_algorithms.supported_schemes(),vec![SignatureScheme::ML_DSA_87]);
     }
 
     #[test]
@@ -305,16 +357,14 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn hybrid_key_exchange_preserves_ed25519_and_p256_peer_identities() {
-        let ed=random_identity();let p256=p256_identity();
-        for (a,b) in [(ed.clone(),p256.clone()),(p256.clone(),ed.clone())] {
-            let (c,s)=handshake(dial_config(provider(),a.clone(),fp(&b),true).unwrap(),
-                accept_config(provider(),b.clone(),BTreeSet::from([fp(&a)]),true).unwrap()).await;
-            let (c,s)=(c.unwrap(),s.unwrap());
-            assert_eq!(c.get_ref().1.negotiated_key_exchange_group().unwrap().name(),rustls::NamedGroup::X25519MLKEM768);
-            assert_eq!(s.get_ref().1.negotiated_key_exchange_group().unwrap().name(),rustls::NamedGroup::X25519MLKEM768);
-            assert_eq!(c.get_ref().1.peer_certificates().unwrap()[0],b.cert[0]);
-            assert_eq!(s.get_ref().1.peer_certificates().unwrap()[0],a.cert[0]);
+    async fn rejects_classical_peer_identities_even_when_pinned() {
+        let pq=random_identity();
+        for classical in [ed25519_identity(),p256_identity()] {
+            for (a,b) in [(pq.clone(),classical.clone()),(classical,pq.clone())] {
+                let (c,s)=handshake(dial_config(provider(),a.clone(),fp(&b),true).unwrap(),
+                    accept_config(provider(),b.clone(),BTreeSet::from([fp(&a)]),true).unwrap()).await;
+                assert!(c.is_err() || s.is_err(), "classical-only authentication must fail");
+            }
         }
     }
     #[tokio::test]

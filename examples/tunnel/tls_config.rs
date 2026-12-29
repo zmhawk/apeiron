@@ -1,7 +1,7 @@
 //! Shared TLS configuration for the fixed-target tunnel examples.
 use rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
-    crypto::{CryptoProvider, aws_lc_rs},
+    ClientConfig, RootCertStore, ServerConfig, SignatureScheme,
+    crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     server::WebPkiClientVerifier,
 };
@@ -19,6 +19,13 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 fn provider() -> Arc<CryptoProvider> {
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
+    let algorithms = provider.signature_verification_algorithms;
+    let index = algorithms.mapping.iter().position(|(scheme, _)| *scheme == SignatureScheme::ML_DSA_87)
+        .expect("AWS-LC provider must support ML-DSA-87");
+    let mapping = &algorithms.mapping[index..index + 1];
+    provider.signature_verification_algorithms = WebPkiSupportedAlgorithms {
+        all: mapping[0].1, mapping,
+    };
     Arc::new(provider)
 }
 

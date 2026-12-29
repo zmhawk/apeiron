@@ -48,7 +48,7 @@ sudo ip netns exec qtcp-left curl --fail --max-time 10 http://127.0.0.1:18080/TU
 - 服务端：`--tls server-chain.pem server-key.pem`
 - 客户端：`--tls ca.pem demo.test`
 
-使用自己的 PEM 证书文件；服务端证书须包含对应的 DNS SAN。TLS 1.3，不跳过证书验证，不自动降级明文。
+使用 ML-DSA-87 签名的 PEM 证书及私钥（包括信任链）；服务端证书须包含对应的 DNS SAN。TLS 1.3，不跳过证书验证，不自动降级明文。
 
 ## HTTP/2 CONNECT
 

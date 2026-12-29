@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const enrollmentDomain = "qtcp-enroll-v1\x00"
+const enrollmentDomain = "apeiron-enroll-v2\x00"
 const nonceTTL = 2 * time.Minute
 const maxNonces = 256
 const maxPending = 128
@@ -135,6 +135,29 @@ func (a *app) consumeNonce(nonce string) bool {
 	delete(a.nonces, nonce)
 	return ok && expires.After(time.Now())
 }
+
+// A canonical RFC 9881 SubjectPublicKeyInfo for ML-DSA-87.
+const identitySPKIBytes = 2614
+
+func parseIdentitySPKI(spki []byte) (*mldsa.PublicKey, error) {
+	if len(spki) != identitySPKIBytes {
+		return nil, fmt.Errorf("invalid ML-DSA-87 SPKI length")
+	}
+	pub, err := x509.ParsePKIXPublicKey(spki)
+	if err != nil {
+		return nil, err
+	}
+	key, ok := pub.(*mldsa.PublicKey)
+	if !ok || key.Parameters() != mldsa.MLDSA87() {
+		return nil, fmt.Errorf("identity must be ML-DSA-87")
+	}
+	canonical, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil || !bytes.Equal(spki, canonical) {
+		return nil, fmt.Errorf("non-canonical ML-DSA-87 SPKI")
+	}
+	return key, nil
+}
+
 func (a *app) enrollmentRegister(w http.ResponseWriter, r *http.Request) {
 	var proof enrollmentProof
 	if !decode(w, r, &proof) {
@@ -146,23 +169,13 @@ func (a *app) enrollmentRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	spki, e := raw64.DecodeString(proof.PublicKey)
-	if e != nil || len(spki) > 128 {
-		fail(w, 400, "公钥无效")
-		return
-	}
-	pub, e := x509.ParsePKIXPublicKey(spki)
 	if e != nil {
 		fail(w, 400, "公钥无效")
 		return
 	}
-	key, ok := pub.(ed25519.PublicKey)
-	if !ok {
-		fail(w, 400, "仅支持 Ed25519 公钥")
-		return
-	}
-	canonical, e := x509.MarshalPKIXPublicKey(key)
-	if e != nil || !bytes.Equal(spki, canonical) {
-		fail(w, 400, "公钥编码无效")
+	key, e := parseIdentitySPKI(spki)
+	if e != nil {
+		fail(w, 400, "仅支持 ML-DSA-87 公钥")
 		return
 	}
 	payload, e := raw64.DecodeString(proof.Payload)
@@ -171,13 +184,13 @@ func (a *app) enrollmentRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sig, e := raw64.DecodeString(proof.Signature)
-	if e != nil || len(sig) != ed25519.SignatureSize {
+	if e != nil || len(sig) != mldsa.MLDSA87().SignatureSize() {
 		fail(w, 400, "签名无效")
 		return
 	}
 	signed := append([]byte(enrollmentDomain), nonce...)
 	signed = append(signed, payload...)
-	if !ed25519.Verify(key, signed, sig) {
+	if mldsa.Verify(key, signed, sig, nil) != nil {
 		fail(w, 401, "公钥身份证明失败")
 		return
 	}
@@ -192,8 +205,7 @@ func (a *app) enrollmentRegister(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "注册资料无效")
 		return
 	}
-	hash := sha256.Sum256(spki)
-	n := Node{Name: p.Name, Addresses: p.Addresses, ListenPort: p.ListenPort, Protocol: p.Protocol, Fingerprint: "SHA256:" + raw64.EncodeToString(hash[:])}
+	n := Node{Name: p.Name, Addresses: p.Addresses, ListenPort: p.ListenPort, Protocol: p.Protocol, Fingerprint: fingerprintOf(spki)}
 	if e = n.validate(); e != nil {
 		fail(w, 400, e.Error())
 		return
@@ -234,6 +246,7 @@ func (a *app) enrollmentRegister(w http.ResponseWriter, r *http.Request) {
 			if len(rs) > 47 {
 				rs = rs[:47]
 			}
+			hash := sha256.Sum256(spki)
 			n.Name = fmt.Sprintf("%s-%s", string(rs), hex.EncodeToString(hash[:6]))
 		}
 		result, err := tx.ExecContext(r.Context(), `INSERT INTO nodes(name,addresses,listen_port,protocol,fingerprint,registration,last_seen,version,reported_addresses,reported_listen_port,reported_protocol)
