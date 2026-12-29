@@ -1,13 +1,6 @@
 //! Virtual-IP stream ingress. Linux terminates application TCP in the kernel;
 //! the H2 CONNECT carries bytes, not original IP packets.
-use std::net::IpAddr;
-
-pub fn valid_virtual_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_private(),
-        IpAddr::V6(ip) => ip.is_unique_local(),
-    }
-}
+use super::config::valid_virtual_ip;
 
 #[cfg(target_os = "linux")]
 mod linux {

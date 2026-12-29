@@ -489,7 +489,7 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             && req.uri().path_and_query().is_none() {
             req.uri().authority().and_then(requested_target).and_then(|(host, port)| {
                 let ip = host.parse::<std::net::IpAddr>().ok()?;
-                super::transparent::valid_virtual_ip(ip).then_some(port)
+                super::config::valid_virtual_ip(ip).then_some(port)
             })
         } else { None };
         let egress = if let Some(port) = transparent {

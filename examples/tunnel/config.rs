@@ -166,6 +166,15 @@ struct TlsSpec {
     key: Option<PathBuf>,
     client_ca: Option<PathBuf>,
 }
+/// A transparent peer address is a private IPv4 or unique-local IPv6
+/// address, independent of the platform's ingress implementation.
+pub(super) fn valid_virtual_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private(),
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    }
+}
+
 fn default_connections() -> usize { 8 }
 fn yes() -> bool { true }
 
@@ -396,7 +405,7 @@ impl FileConfig {
             if self.mode != Mode::Dial || self.protocol != Protocol::H2 {
                 return Err("virtual_ip requires an H2 dial peer".into());
             }
-            if !super::transparent::valid_virtual_ip(ip) || self.peer == Some(ip) || self.local_ip == Some(ip) {
+            if !valid_virtual_ip(ip) || self.peer == Some(ip) || self.local_ip == Some(ip) {
                 return Err("virtual_ip must be a distinct private IPv4 or unique-local IPv6 address".into());
             }
         }
