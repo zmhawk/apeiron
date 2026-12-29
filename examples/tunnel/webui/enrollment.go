@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const enrollmentDomain = "apeiron-enroll-v2\x00"
+const pollDomain = "apeiron-poll-v3\x00"
 const nonceTTL = 2 * time.Minute
 const maxNonces = 256
 const maxPending = 128
@@ -79,22 +79,18 @@ type challengeResponse struct {
 	ExpiresIn int    `json:"expires_in"`
 }
 type enrollmentPayload struct {
-	Name       string   `json:"name"`
-	Addresses  []string `json:"addresses"`
-	ListenPort int      `json:"listen_port"`
-	Protocol   string   `json:"protocol"`
-	Version    string   `json:"version"`
+	Name          string   `json:"name"`
+	Addresses     []string `json:"addresses"`
+	ListenPort    int      `json:"listen_port"`
+	Protocol      string   `json:"protocol"`
+	Version       string   `json:"version"`
+	KnownRevision string   `json:"known_revision"`
 }
 type enrollmentProof struct {
 	Nonce     string `json:"nonce"`
 	PublicKey string `json:"public_key"`
 	Payload   string `json:"payload"`
 	Signature string `json:"signature"`
-}
-type enrollmentResponse struct {
-	ID          int64  `json:"id"`
-	Status      string `json:"status"`
-	Fingerprint string `json:"fingerprint"`
 }
 
 var raw64 = base64.RawStdEncoding.Strict()
@@ -158,7 +154,11 @@ func parseIdentitySPKI(spki []byte) (*mldsa.PublicKey, error) {
 	return key, nil
 }
 
-func (a *app) enrollmentRegister(w http.ResponseWriter, r *http.Request) {
+func (a *app) pollConfig(w http.ResponseWriter, r *http.Request) {
+	if r.TLS == nil || a.controllerKey == nil {
+		fail(w, 403, "配置轮询需要 HTTPS")
+		return
+	}
 	var proof enrollmentProof
 	if !decode(w, r, &proof) {
 		return
@@ -188,7 +188,7 @@ func (a *app) enrollmentRegister(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "签名无效")
 		return
 	}
-	signed := append([]byte(enrollmentDomain), nonce...)
+	signed := append([]byte(pollDomain), nonce...)
 	signed = append(signed, payload...)
 	if mldsa.Verify(key, signed, sig, nil) != nil {
 		fail(w, 401, "公钥身份证明失败")
@@ -203,6 +203,10 @@ func (a *app) enrollmentRegister(w http.ResponseWriter, r *http.Request) {
 	d.DisallowUnknownFields()
 	if e = d.Decode(&p); e != nil || d.Decode(new(any)) != io.EOF {
 		fail(w, 400, "注册资料无效")
+		return
+	}
+	if p.KnownRevision != "" && !validDigest(p.KnownRevision) {
+		fail(w, 400, "配置版本无效")
 		return
 	}
 	n := Node{Name: p.Name, Addresses: p.Addresses, ListenPort: p.ListenPort, Protocol: p.Protocol, Fingerprint: fingerprintOf(spki)}
@@ -270,12 +274,37 @@ func (a *app) enrollmentRegister(w http.ResponseWriter, r *http.Request) {
 		dbError(w, e)
 		return
 	}
+	// Registration, heartbeat and effective configuration use one transaction.
+	result := managedConfig{ID: id, Fingerprint: n.Fingerprint, Nonce: proof.Nonce, Status: status}
+	if status == "approved" {
+		self, err := scanNode(tx.QueryRowContext(r.Context(), nodeSelect+" WHERE id=?", id))
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+		result.Config, e = buildManagedConfig(r.Context(), tx, self)
+		if e != nil {
+			dbError(w, e)
+			return
+		}
+	}
+	result.Revision = configRevision(result.ID, result.Status, result.Config)
+	if result.Revision == p.KnownRevision {
+		result.Unchanged = true
+		result.Config = ""
+	}
 	if e = tx.Commit(); e != nil {
 		dbError(w, e)
 		return
 	}
-	respond(w, 200, enrollmentResponse{id, status, n.Fingerprint})
+	envelope, e := signConfig(a.controllerKey, result)
+	if e != nil {
+		dbError(w, e)
+		return
+	}
+	respond(w, 200, envelope)
 }
+
 func (a *app) approval(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {

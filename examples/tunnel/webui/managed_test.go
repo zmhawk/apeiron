@@ -41,9 +41,10 @@ func TestManagedPull(t *testing.T) {
 		return w
 	}
 	type actor struct {
-		pub  []byte
-		priv *mldsa.PrivateKey
-		fp   string
+		pub      []byte
+		priv     *mldsa.PrivateKey
+		fp       string
+		metadata enrollmentPayload
 	}
 	actors := []actor{}
 	proof := func(who actor, domain string, data []byte) enrollmentProof {
@@ -59,14 +60,17 @@ func TestManagedPull(t *testing.T) {
 	for _, name := range []string{"a", "b", "c"} {
 		k, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 		spki, _ := x509.MarshalPKIXPublicKey(k.Public())
-		who := actor{spki, k, fingerprintOf(spki)}
+		who := actor{spki, k, fingerprintOf(spki), enrollmentPayload{Name: name, Addresses: []string{"192.0.2." + string(rune('2'+len(actors)))}, ListenPort: 41000, Protocol: "h2"}}
 		actors = append(actors, who)
-		md, _ := json.Marshal(enrollmentPayload{Name: name, Addresses: []string{"192.0.2." + string(rune('1'+len(actors)))}, ListenPort: 41000, Protocol: "h2"})
-		call("POST", "/api/enrollment/register", proof(who, enrollmentDomain, md), 200, true)
+		md, _ := json.Marshal(who.metadata)
+		call("POST", "/api/config/poll", proof(who, pollDomain, md), 200, true)
 	}
-	pull := func(who actor) managedConfig {
-		req := proof(who, pullDomain, []byte("{}"))
-		w := call("POST", "/api/config/pull", req, 200, true)
+	pullWithRevision := func(who actor, revision string) managedConfig {
+		md := who.metadata
+		md.KnownRevision = revision
+		payload, _ := json.Marshal(md)
+		req := proof(who, pollDomain, payload)
+		w := call("POST", "/api/config/poll", req, 200, true)
 		var s signedConfig
 		json.Unmarshal(w.Body.Bytes(), &s)
 		data, _ := raw64.DecodeString(s.Payload)
@@ -80,9 +84,11 @@ func TestManagedPull(t *testing.T) {
 		if p.Nonce != req.Nonce || p.Fingerprint != who.fp {
 			t.Fatal("incorrect binding")
 		}
-		call("POST", "/api/config/pull", req, 401, true)
+		call("POST", "/api/config/poll", req, 401, true)
 		return p
 	}
+	pull := func(who actor) managedConfig { return pullWithRevision(who, "") }
+
 	if p := pull(actors[0]); p.Status != "pending" || p.Config != "" {
 		t.Fatal(p)
 	}
@@ -105,12 +111,18 @@ func TestManagedPull(t *testing.T) {
 	if !strings.Contains(pull(actors[2]).Config, "udp_ports = [5353]") {
 		t.Fatal("UDP-only ACL missing")
 	}
+	if unchanged := pullWithRevision(actors[0], aconf.Revision); !unchanged.Unchanged || unchanged.Config != "" || unchanged.Revision != aconf.Revision {
+		t.Fatal("unchanged config sent again")
+	}
+	if p := pullWithRevision(actors[1], bconf.Revision); p.Unchanged || p.Revision == bconf.Revision || p.Config == "" {
+		t.Fatal("affected peer did not receive changed config")
+	}
 	if aconf.Config != pull(actors[0]).Config {
 		t.Fatal("unstable config")
 	}
-	call("POST", "/api/config/pull", proof(actors[0], pullDomain, []byte("{}")), 403, false)
+	call("POST", "/api/config/poll", proof(actors[0], pollDomain, []byte("{}")), 403, false)
 	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "rejected"}, 200, true)
-	if p := pull(actors[0]); p.Status != "rejected" || p.Config != "" {
+	if p := pullWithRevision(actors[0], aconf.Revision); p.Status != "rejected" || p.Config != "" || p.Unchanged || p.Revision == aconf.Revision {
 		t.Fatal("revocation failed")
 	}
 	if p := pull(actors[1]); strings.Contains(p.Config, "[listen]") || !strings.Contains(p.Config, "udp_ports = [5353]") {

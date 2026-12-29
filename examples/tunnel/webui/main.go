@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"embed"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -238,8 +237,7 @@ func (n *Node) validate() error {
 		if !strings.HasPrefix(n.Fingerprint, "SHA512:") {
 			return errors.New("公钥指纹应为 SHA512:… 格式")
 		}
-		decoded, e := base64.RawStdEncoding.Strict().DecodeString(strings.TrimPrefix(n.Fingerprint, "SHA512:"))
-		if e != nil || len(decoded) != 64 || "SHA512:"+base64.RawStdEncoding.EncodeToString(decoded) != n.Fingerprint {
+		if !validDigest(n.Fingerprint) {
 			return errors.New("公钥指纹应为 64 字节 SHA-512 的无填充 Base64")
 		}
 	}
@@ -426,8 +424,7 @@ func (a *app) handler(allowedHost string) http.Handler {
 		respond(w, 200, health)
 	})
 	mux.HandleFunc("POST /api/enrollment/challenge", a.enrollmentChallenge)
-	mux.HandleFunc("POST /api/enrollment/register", a.enrollmentRegister)
-	mux.HandleFunc("POST /api/config/pull", a.pullConfig)
+	mux.HandleFunc("POST /api/config/poll", a.pollConfig)
 	mux.HandleFunc("PUT /api/nodes/{id}/approval", a.approval)
 	mux.HandleFunc("GET /api/nodes", a.nodes)
 	mux.HandleFunc("POST /api/nodes", a.saveNode)
@@ -458,7 +455,7 @@ func (a *app) handler(allowedHost string) http.Handler {
 		}
 		// Nodes can reach the enrollment API, but their access to the
 		// Tailnet address must not give them operator approval privileges.
-		enrollment := r.URL.Path == "/api/enrollment/challenge" || r.URL.Path == "/api/enrollment/register" || r.URL.Path == "/api/health" || r.URL.Path == "/api/config/pull"
+		enrollment := r.URL.Path == "/api/enrollment/challenge" || r.URL.Path == "/api/health" || r.URL.Path == "/api/config/poll"
 		if !enrollment {
 			client, _, e := net.SplitHostPort(r.RemoteAddr)
 			local, _, e2 := net.SplitHostPort(allowedHost)

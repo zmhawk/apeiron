@@ -12,7 +12,7 @@ use std::{
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
-const DOMAIN: &[u8] = b"apeiron-enroll-v2\0";
+const POLL_DOMAIN: &[u8] = b"apeiron-poll-v3\0";
 
 #[derive(Serialize, Clone)]
 struct Metadata {
@@ -40,12 +40,6 @@ struct Proof {
     public_key: String,
     payload: String,
     signature: String,
-}
-#[derive(Deserialize, Debug)]
-struct Registration {
-    id: u64,
-    status: String,
-    fingerprint: String,
 }
 
 fn hostname() -> String {
@@ -155,59 +149,32 @@ fn proof_data(
     })
 }
 
-fn register(
-    base: &str,
-    agent: &ureq::Agent,
-    identity: &CertifiedKey,
-    metadata: &Metadata,
-) -> Result<Registration, Error> {
-    let challenge: Challenge = agent
-        .post(&format!("{base}/api/enrollment/challenge"))
-        .send_json(serde_json::json!({}))?
-        .body_mut()
-        .with_config()
-        .limit(4096)
-        .read_json()?;
-    let proof = proof_data(
-        identity,
-        &challenge.nonce,
-        DOMAIN,
-        &serde_json::to_vec(metadata)?,
-    )?;
-    let registration: Registration = agent
-        .post(&format!("{base}/api/enrollment/register"))
-        .send_json(&proof)?
-        .body_mut()
-        .with_config()
-        .limit(4096)
-        .read_json()?;
-    let expected = Fingerprint::from_spki(identity.cert[0].as_ref()).to_string();
-    if registration.fingerprint != expected
-        || registration.id == 0
-        || !matches!(
-            registration.status.as_str(),
-            "pending" | "approved" | "rejected"
-        )
-    {
-        return Err("controller returned an inconsistent registration".into());
-    }
-    Ok(registration)
-}
-
-const PULL_DOMAIN: &[u8] = b"apeiron-pull-v2\0";
-const CONFIG_DOMAIN: &[u8] = b"apeiron-config-v2\0";
+const CONFIG_DOMAIN: &[u8] = b"apeiron-config-v3\0";
 #[derive(Serialize, Deserialize, Clone)]
 struct SignedConfig {
     public_key: String,
     payload: String,
     signature: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct ManagedConfig {
+    id: u64,
     fingerprint: String,
     nonce: String,
     status: String,
+    #[serde(default)]
     config: String,
+    revision: String,
+    unchanged: bool,
+}
+fn config_revision(id: u64, status: &str, config: &str) -> String {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA512);
+    digest.update(b"apeiron-config-revision-v1\0");
+    digest.update(&id.to_be_bytes());
+    digest.update(status.as_bytes());
+    digest.update(b"\0");
+    digest.update(config.as_bytes());
+    format!("SHA512:{}", STANDARD_NO_PAD.encode(digest.finish().as_ref()))
 }
 fn verify(
     s: &SignedConfig,
@@ -229,10 +196,13 @@ fn verify(
         .verify(&signed, &sig)
         .map_err(|_| "controller signature verification failed")?;
     let p: ManagedConfig = serde_json::from_slice(&data)?;
-    if p.fingerprint != recipient
+    if p.id == 0 || p.fingerprint != recipient
         || nonce.is_some_and(|n| p.nonce != n)
         || !matches!(p.status.as_str(), "approved" | "pending" | "rejected")
         || p.status != "approved" && !p.config.is_empty()
+        || Fingerprint::parse(&p.revision).is_err()
+        || (p.unchanged && (nonce.is_none() || !p.config.is_empty()))
+        || (!p.unchanged && p.revision != config_revision(p.id,&p.status,&p.config))
     {
         return Err("invalid controller configuration binding".into());
     }
@@ -244,9 +214,8 @@ fn pull(
     identity: &CertifiedKey,
     pin: &str,
     metadata: &Metadata,
+    known_revision: &str,
 ) -> Result<(SignedConfig, ManagedConfig), Error> {
-    // Registration and pull use independent one-time challenges and domains.
-    register(base, agent, identity, metadata)?;
     let challenge: Challenge = agent
         .post(&format!("{base}/api/enrollment/challenge"))
         .send_json(serde_json::json!({}))?
@@ -254,9 +223,16 @@ fn pull(
         .with_config()
         .limit(4096)
         .read_json()?;
-    let proof = proof_data(identity, &challenge.nonce, PULL_DOMAIN, b"{}")?;
+    #[derive(Serialize)]
+    struct Poll<'a> {
+        #[serde(flatten)]
+        metadata: &'a Metadata,
+        known_revision: &'a str,
+    }
+    let payload = serde_json::to_vec(&Poll { metadata, known_revision })?;
+    let proof = proof_data(identity, &challenge.nonce, POLL_DOMAIN, &payload)?;
     let s: SignedConfig = agent
-        .post(&format!("{base}/api/config/pull"))
+        .post(&format!("{base}/api/config/poll"))
         .send_json(&proof)?
         .body_mut()
         .with_config()
@@ -264,6 +240,9 @@ fn pull(
         .read_json()?;
     let recipient = Fingerprint::from_spki(identity.cert[0].as_ref()).to_string();
     let p = verify(&s, pin, &recipient, Some(&challenge.nonce))?;
+    if p.unchanged && (known_revision.is_empty() || p.revision != known_revision) {
+        return Err("unchanged revision does not match the requested configuration".into());
+    }
     Ok((s, p))
 }
 fn write_cache(path: &Path, s: &SignedConfig) -> Result<(), Error> {
@@ -340,7 +319,7 @@ pub(crate) async fn run(url: &str, args: &[String]) -> Result<(), Error> {
     }
     let agent: ureq::Agent = builder.build().into();
     let mut tasks = tokio::task::JoinSet::new();
-    let mut current: Option<(String, String)> = None;
+    let mut current: Option<ManagedConfig> = None;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     #[cfg(target_os = "macos")]
@@ -350,7 +329,7 @@ pub(crate) async fn run(url: &str, args: &[String]) -> Result<(), Error> {
             match prepare(&p, &key) {
                 Ok(groups) => {
                     eprintln!("verified cached controller configuration ({})", p.status);
-                    current = Some((p.status, p.config));
+                    current = Some(p);
                     start(&mut tasks, groups);
                 }
                 Err(e) => eprintln!("cached configuration unavailable: {e}"),
@@ -368,17 +347,24 @@ pub(crate) async fn run(url: &str, args: &[String]) -> Result<(), Error> {
             }
             _=tick.tick()=>{
                 let (agent,base,pin2,identity,metadata)=(agent.clone(),base.clone(),pin.clone(),identity.clone(),opts.metadata.clone());
-                let request=tokio::task::spawn_blocking(move||pull(&base,&agent,&identity,&pin2,&metadata));
+                let known_revision = current.as_ref().map(|p|p.revision.clone()).unwrap_or_default();
+                let request=tokio::task::spawn_blocking(move||pull(&base,&agent,&identity,&pin2,&metadata,&known_revision));
                 let result=tokio::select!{r=request=>r?,_=term.recv()=>break,_=interrupt.recv()=>break};
                 match result{
                     Ok((signed,p))=>{
-                        let changed=current.as_ref().is_none_or(|old|old.0!=p.status||old.1!=p.config);
+                        if p.unchanged {
+                            if !current.as_ref().is_some_and(|old|old.status==p.status&&old.revision==p.revision&&old.id==p.id) {
+                                eprintln!("controller unchanged response does not match current configuration");
+                            }
+                            continue;
+                        }
+                        let changed=current.as_ref().is_none_or(|old|old.revision!=p.revision||old.id!=p.id);
                         if changed||opts.once{
                             match prepare(&p,&key){
                                 Ok(groups)=>{
                                     if let Err(e)=write_cache(&cache,&signed){
                                         if p.status!="approved"{
-                                            stop(&mut tasks).await;current=Some((p.status,p.config));
+                                            stop(&mut tasks).await;current=Some(p);
                                             let _=std::fs::remove_file(&cache);
                                         }
                                         if opts.once{return Err(e)}
@@ -388,7 +374,7 @@ pub(crate) async fn run(url: &str, args: &[String]) -> Result<(), Error> {
                                     eprintln!("controller configuration verified ({})",p.status);
                                     if opts.once {return Ok(())}
                                     stop(&mut tasks).await;
-                                    current=Some((p.status,p.config));
+                                    current=Some(p);
                                     start(&mut tasks,groups);
                                 }
                                 Err(e)=>{if opts.once{return Err(e)};eprintln!("controller configuration rejected: {e}");}
@@ -398,7 +384,7 @@ pub(crate) async fn run(url: &str, args: &[String]) -> Result<(), Error> {
                     Err(e)=>{
                         if opts.once{return Err(e)}
                         eprintln!("controller unavailable; keep last verified configuration: {e}");
-                        if current.is_none(){if let Ok(p)=read_cache(&cache,&pin,&recipient){if let Ok(groups)=prepare(&p,&key){current=Some((p.status,p.config));start(&mut tasks,groups)}}}
+                        if current.is_none(){if let Ok(p)=read_cache(&cache,&pin,&recipient){if let Ok(groups)=prepare(&p,&key){current=Some(p);start(&mut tasks,groups)}}}
                     }
                 }
             }
@@ -424,7 +410,8 @@ mod tests {
         let pair = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
         let spki = [rpk::ML_DSA_87_SPKI_PREFIX, pair.public_key().as_ref()].concat();
         let pin = Fingerprint::from_spki(&spki).to_string();
-        let data = br#"{"fingerprint":"node","nonce":"nonce","status":"approved","config":""}"#;
+        let data = serde_json::to_vec(&serde_json::json!({"id":1,"fingerprint":"node","nonce":"nonce","status":"approved","config":"","revision":config_revision(1,"approved",""),"unchanged":false})).unwrap();
+        let data = data.as_slice();
         let mut signature=vec![0; rpk::ML_DSA_87_SIGNATURE_BYTES];
         let n=pair.sign(&[CONFIG_DOMAIN, data].concat(), &mut signature).unwrap();
         signature.truncate(n);
@@ -444,9 +431,37 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_confirmation_cannot_replace_the_full_signed_cache() {
+        use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_87_SIGNING, KeyPair};
+        let pair = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+        let spki = [rpk::ML_DSA_87_SPKI_PREFIX, pair.public_key().as_ref()].concat();
+        let pin = Fingerprint::from_spki(&spki).to_string();
+        let revision = config_revision(1,"approved","active config");
+        let sign = |p: serde_json::Value| {
+            let data = serde_json::to_vec(&p).unwrap();
+            let mut sig = vec![0; rpk::ML_DSA_87_SIGNATURE_BYTES];
+            let n = pair.sign(&[CONFIG_DOMAIN,data.as_slice()].concat(),&mut sig).unwrap();
+            sig.truncate(n);
+            SignedConfig { public_key: STANDARD_NO_PAD.encode(&spki), payload: STANDARD_NO_PAD.encode(data), signature: STANDARD_NO_PAD.encode(sig) }
+        };
+        let mut p = serde_json::json!({"id":1,"fingerprint":"node","nonce":"fresh","status":"approved","revision":revision,"unchanged":true});
+        let ack=sign(p.clone());
+        assert!(verify(&ack,&pin,"node",Some("fresh")).unwrap().unchanged);
+        assert!(verify(&ack,&pin,"node",None).is_err());
+        assert!(verify(&ack,&pin,"node",Some("old")).is_err());
+        p["config"]=serde_json::json!("active config");
+        assert!(verify(&sign(p.clone()),&pin,"node",Some("fresh")).is_err());
+        p["unchanged"]=serde_json::json!(false);
+        assert!(verify(&sign(p.clone()),&pin,"node",Some("fresh")).is_ok());
+        p["config"]=serde_json::json!("changed config");
+        assert!(verify(&sign(p),&pin,"node",Some("fresh")).is_err());
+    }
+
+    #[test]
     fn signed_config_rejects_classical_or_lower_mldsa_even_with_matching_pin() {
         use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_44_SIGNING};
-        let data=br#"{"fingerprint":"node","nonce":"nonce","status":"approved","config":""}"#;
+        let data=serde_json::to_vec(&serde_json::json!({"id":1,"fingerprint":"node","nonce":"nonce","status":"approved","config":"","revision":config_revision(1,"approved",""),"unchanged":false})).unwrap();
+        let data=data.as_slice();
         let message=[CONFIG_DOMAIN,data].concat();
         let ed=ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let ed=ring::signature::Ed25519KeyPair::from_pkcs8(ed.as_ref()).unwrap();

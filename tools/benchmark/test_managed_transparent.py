@@ -86,6 +86,15 @@ def main():
             print(transfer(18082),flush=True);print(transfer(18081,"deny"),flush=True)
             print(ns(a,"python3","-c",UDP_CLIENT,target,"18090","B","allow",timeout=35),flush=True)
             cache=d/"A.key.controller-cache";previous=hashlib.sha256(cache.read_bytes()).hexdigest()
+            # A successful unchanged poll still updates heartbeat without
+            # replacing the full signed cache or restarting the data plane.
+            reloads=(d/"A.log").read_text().count("controller configuration verified (approved)")
+            last_seen=next(r["last_seen"] for r in admin("GET","/api/nodes") if r["name"]=="A")
+            wait_until(lambda:next(r["last_seen"] for r in admin("GET","/api/nodes") if r["name"]=="A")!=last_seen)
+            time.sleep(.5)
+            assert hashlib.sha256(cache.read_bytes()).hexdigest()==previous
+            assert (d/"A.log").read_text().count("controller configuration verified (approved)")==reloads
+            print("unchanged poll updated heartbeat, preserved signed cache and tunnel",flush=True)
             # Wrong signing pin and ambiguous local/controller mode both fail.
             bad=base+"#SHA512:"+"A"*86
             for args in ([tunnel,"--controller",bad,"--ca",ca,"--key",d/"A.key","--once"],[tunnel,"-c",d/"absent.toml","--controller",url]):

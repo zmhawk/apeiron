@@ -8,22 +8,25 @@ import (
 	"crypto/sha512"
 	"crypto/x509"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/netip"
 	"sort"
+	"strings"
 )
 
-const pullDomain = "apeiron-pull-v2\x00"
-const configDomain = "apeiron-config-v2\x00"
+const configDomain = "apeiron-config-v3\x00"
 
 type managedConfig struct {
+	ID          int64  `json:"id"`
 	Fingerprint string `json:"fingerprint"`
 	Nonce       string `json:"nonce"`
 	Status      string `json:"status"`
-	Config      string `json:"config"`
+	Config      string `json:"config,omitempty"`
+	Revision    string `json:"revision"`
+	Unchanged   bool   `json:"unchanged"`
 }
 type signedConfig struct {
 	PublicKey string `json:"public_key"`
@@ -65,6 +68,24 @@ func managedIdentity(db *sql.DB) (*mldsa.PrivateKey, error) {
 func fingerprintOf(spki []byte) string {
 	h := sha512.Sum512(spki)
 	return "SHA512:" + raw64.EncodeToString(h[:])
+}
+func validDigest(value string) bool {
+	if !strings.HasPrefix(value, "SHA512:") {
+		return false
+	}
+	decoded, err := raw64.DecodeString(strings.TrimPrefix(value, "SHA512:"))
+	return err == nil && len(decoded) == 64 && "SHA512:"+raw64.EncodeToString(decoded) == value
+}
+func configRevision(id int64, status, config string) string {
+	h := sha512.New()
+	h.Write([]byte("apeiron-config-revision-v1\x00"))
+	var idBytes [8]byte
+	binary.BigEndian.PutUint64(idBytes[:], uint64(id))
+	h.Write(idBytes[:])
+	h.Write([]byte(status))
+	h.Write([]byte{0})
+	h.Write([]byte(config))
+	return "SHA512:" + raw64.EncodeToString(h.Sum(nil))
 }
 func controllerFingerprint(key *mldsa.PrivateKey) string {
 	spki, _ := x509.MarshalPKIXPublicKey(key.Public())
@@ -263,78 +284,4 @@ func buildManagedConfig(ctx context.Context, tx *sql.Tx, self Node) (string, err
 		fmt.Fprintf(&b, "[peers.node_%d.tls]\nserver_fingerprint = %q\n[peers.node_%d.tuning]\nfec_key = %q\n", n.ID, n.Fingerprint, n.ID, key)
 	}
 	return b.String(), nil
-}
-func (a *app) pullConfig(w http.ResponseWriter, r *http.Request) {
-	if r.TLS == nil || a.controllerKey == nil {
-		fail(w, 403, "配置拉取需要 HTTPS")
-		return
-	}
-	var proof enrollmentProof
-	if !decode(w, r, &proof) {
-		return
-	}
-	nonce, e := raw64.DecodeString(proof.Nonce)
-	if e != nil || len(nonce) != 32 {
-		fail(w, 400, "挑战无效")
-		return
-	}
-	spki, e := raw64.DecodeString(proof.PublicKey)
-	if e != nil {
-		fail(w, 400, "公钥无效")
-		return
-	}
-	key, e := parseIdentitySPKI(spki)
-	if e != nil {
-		fail(w, 400, "公钥无效")
-		return
-	}
-	payload, e := raw64.DecodeString(proof.Payload)
-	if e != nil || !bytes.Equal(payload, []byte("{}")) {
-		fail(w, 400, "请求无效")
-		return
-	}
-	sig, e := raw64.DecodeString(proof.Signature)
-	if e != nil || len(sig) != mldsa.MLDSA87().SignatureSize() || mldsa.Verify(key, append(append([]byte(pullDomain), nonce...), payload...), sig, nil) != nil {
-		fail(w, 401, "身份验证失败")
-		return
-	}
-	if !a.consumeNonce(proof.Nonce) {
-		fail(w, 401, "挑战已过期或使用")
-		return
-	}
-	fp := fingerprintOf(spki)
-	tx, e := a.db.BeginTx(r.Context(), nil)
-	if e != nil {
-		dbError(w, e)
-		return
-	}
-	defer tx.Rollback()
-	p := managedConfig{Fingerprint: fp, Nonce: proof.Nonce, Status: "rejected"}
-	n, e := scanNode(tx.QueryRowContext(r.Context(), nodeSelect+" WHERE fingerprint=?", fp))
-	if e == nil {
-		p.Status = n.Registration
-		if p.Status == "manual" {
-			p.Status = "pending"
-		}
-		if p.Status == "approved" {
-			p.Config, e = buildManagedConfig(r.Context(), tx, n)
-			if e != nil {
-				dbError(w, e)
-				return
-			}
-		}
-	} else if e != sql.ErrNoRows {
-		dbError(w, e)
-		return
-	}
-	if e = tx.Commit(); e != nil {
-		dbError(w, e)
-		return
-	}
-	signed, e := signConfig(a.controllerKey, p)
-	if e != nil {
-		dbError(w, e)
-		return
-	}
-	respond(w, 200, signed)
 }

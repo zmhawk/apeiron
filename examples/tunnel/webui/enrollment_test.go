@@ -18,11 +18,15 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer db.Close()
-	h := (&app{db: db}).handler("100.64.90.10:19092")
+	controller, e := managedIdentity(db)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h := (&app{db: db, controllerKey: controller}).handler("100.64.90.10:19092")
 	call := func(method, path string, body any, status int, local bool) []byte {
 		t.Helper()
 		b, _ := json.Marshal(body)
-		r := httptest.NewRequest(method, "http://100.64.90.10:19092"+path, bytes.NewReader(b))
+		r := httptest.NewRequest(method, "https://100.64.90.10:19092"+path, bytes.NewReader(b))
 		if body != nil {
 			r.Header.Set("Content-Type", "application/json")
 		}
@@ -37,6 +41,20 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 		}
 		return w.Body.Bytes()
 	}
+	decodeConfig := func(raw []byte, p *managedConfig) {
+		t.Helper()
+		var signed signedConfig
+		if err := json.Unmarshal(raw, &signed); err != nil {
+			t.Fatal(err)
+		}
+		data, err := raw64.DecodeString(signed.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(data, p); err != nil {
+			t.Fatal(err)
+		}
+	}
 	key, e := mldsa.GenerateKey(mldsa.MLDSA87())
 	if e != nil {
 		t.Fatal(e)
@@ -50,7 +68,7 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 			report = []string{"192.0.2.1", "2001:db8::1"}
 		}
 		b, _ := json.Marshal(enrollmentPayload{Name: name, Addresses: report, ListenPort: port, Protocol: "h2", Version: "test"})
-		signed := append([]byte(enrollmentDomain), nonce...)
+		signed := append([]byte(pollDomain), nonce...)
 		signed = append(signed, b...)
 		sig, err := key.Sign(nil, signed, nil)
 		if err != nil {
@@ -61,9 +79,9 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 	p := makeProof("RN", 41000, spki, key)
 	bad := p
 	bad.Payload = raw64.EncodeToString([]byte(`{"name":"spoof"}`))
-	call("POST", "/api/enrollment/register", bad, 401, false)
-	var r enrollmentResponse
-	json.Unmarshal(call("POST", "/api/enrollment/register", p, 200, false), &r)
+	call("POST", "/api/config/poll", bad, 401, false)
+	var r managedConfig
+	decodeConfig(call("POST", "/api/config/poll", p, 200, false), &r)
 	if r.Status != "pending" || r.ID != 1 {
 		t.Fatalf("pending: %+v", r)
 	}
@@ -71,15 +89,15 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 	if e = db.QueryRow("SELECT virtual_ip FROM nodes WHERE id=1").Scan(&pendingIP); e != nil || pendingIP != "" {
 		t.Fatal(pendingIP, e)
 	}
-	call("POST", "/api/enrollment/register", p, 401, false)
+	call("POST", "/api/config/poll", p, 401, false)
 	// A remote enrolling node cannot approve itself or read the catalog.
 	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "approved"}, 403, false)
 	call("GET", "/api/nodes", nil, 403, false)
 	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{1}, TargetNodeIDs: []int64{2}, Ports: []int{22}}, 409, true)
 	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "approved"}, 200, true)
 	p = makeProof("untrusted new display name", 42000, spki, key)
-	var r2 enrollmentResponse
-	json.Unmarshal(call("POST", "/api/enrollment/register", p, 200, false), &r2)
+	var r2 managedConfig
+	decodeConfig(call("POST", "/api/config/poll", p, 200, false), &r2)
 	if r2.ID != r.ID || r2.Status != "approved" || r.Fingerprint != r2.Fingerprint {
 		t.Fatalf("identity changed: %+v %+v", r, r2)
 	}
@@ -94,13 +112,13 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 	n.Addresses = []string{"2001:db8::1"}
 	n.ListenPort = 41001
 	call("PUT", "/api/nodes/1", n, 200, true)
-	call("POST", "/api/enrollment/register", makeProof("RN", 42000, spki, key), 200, false)
+	call("POST", "/api/config/poll", makeProof("RN", 42000, spki, key), 200, false)
 	ns = nil
 	json.Unmarshal(call("GET", "/api/nodes", nil, 200, true), &ns)
 	if len(ns) != 1 || len(ns[0].Addresses) != 1 || ns[0].Addresses[0] != "2001:db8::1" || ns[0].ListenPort != 41001 || len(ns[0].ReportedAddresses) != 2 || ns[0].ReportedListenPort != 42000 {
 		t.Fatalf("heartbeat overwrote configured IPv6 endpoint: %+v", ns)
 	}
-	call("POST", "/api/enrollment/register", makeProof("RN", 42000, spki, key, "198.51.100.2", "2001:db8::2"), 200, false)
+	call("POST", "/api/config/poll", makeProof("RN", 42000, spki, key, "198.51.100.2", "2001:db8::2"), 200, false)
 	ns = nil
 	json.Unmarshal(call("GET", "/api/nodes", nil, 200, true), &ns)
 	if len(ns) != 1 || ns[0].Addresses[0] != "2001:db8::1" || len(ns[0].ReportedAddresses) != 2 || ns[0].ReportedAddresses[1] != "2001:db8::2" {
@@ -110,7 +128,7 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 	n.Addresses = []string{}
 	n.ListenPort = 0
 	call("PUT", "/api/nodes/1", n, 200, true)
-	call("POST", "/api/enrollment/register", makeProof("RN", 42000, spki, key), 200, false)
+	call("POST", "/api/config/poll", makeProof("RN", 42000, spki, key), 200, false)
 	ns = nil
 	json.Unmarshal(call("GET", "/api/nodes", nil, 200, true), &ns)
 	if len(ns) != 1 || len(ns[0].Addresses) != 0 || ns[0].ListenPort != 0 {
@@ -120,13 +138,13 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 	// not the existing approved identity.
 	key2, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 	spki2, _ := x509.MarshalPKIXPublicKey(key2.Public())
-	var r3 enrollmentResponse
-	json.Unmarshal(call("POST", "/api/enrollment/register", makeProof("RN", 41000, spki2, key2), 200, false), &r3)
+	var r3 managedConfig
+	decodeConfig(call("POST", "/api/config/poll", makeProof("RN", 41000, spki2, key2), 200, false), &r3)
 	if r3.ID == r.ID || r3.Status != "pending" {
 		t.Fatalf("name conflict: %+v", r3)
 	}
 	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "rejected"}, 200, true)
-	json.Unmarshal(call("POST", "/api/enrollment/register", makeProof("RN", 43000, spki, key), 200, false), &r2)
+	decodeConfig(call("POST", "/api/config/poll", makeProof("RN", 43000, spki, key), 200, false), &r2)
 	if r2.Status != "rejected" {
 		t.Fatal(r2)
 	}
