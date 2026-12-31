@@ -149,7 +149,7 @@ onUnmounted(()=>{window.removeEventListener('keydown',keydown);clearTimeout(toas
        <h1 class="panel-title">{{page==='nodes'?'节点列表':'ACL 管理'}} <span class="count">{{page==='nodes'?matchedNodes.length:matchedACLs.length}}</span></h1>
        <button class="primary" @click="open(page==='nodes'?'enroll':'acl')"><span class="plus">+</span>{{page==='nodes'?'注册节点':'添加 ACL'}}</button>
       </div>
-      <div class="filters"><label class="search"><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4 4"/></svg><input v-model="search" :placeholder="page==='nodes'?'搜索节点、地址':'搜索节点、端口'" aria-label="搜索"></label><select v-if="page==='acl'" v-model="nodeFilter" aria-label="按节点筛选"><option value="">全部节点</option><option v-for="n in nodes" :key="n.id" :value="String(n.id)">{{n.name}}</option></select></div>
+      <div class="filters"><label class="search"><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4 4"/></svg><input v-model="search" :placeholder="page==='nodes'?'搜索节点、地址':'搜索节点、端口、备注'" aria-label="搜索"></label><select v-if="page==='acl'" v-model="nodeFilter" aria-label="按节点筛选"><option value="">全部节点</option><option v-for="n in nodes" :key="n.id" :value="String(n.id)">{{n.name}}</option></select></div>
      </div>
      <div v-if="loading" class="empty"><span class="loading">正在读取配置…</span></div>
      <template v-else-if="page==='nodes'">
@@ -168,11 +168,12 @@ onUnmounted(()=>{window.removeEventListener('keydown',keydown);clearTimeout(toas
      </template>
      <template v-else>
       <div v-if="matchedACLs.length" class="table-wrap">
-       <table class="acl-table"><thead><tr><th>来源节点</th><th>目标节点</th><th>允许端口</th><th class="actions-head">操作</th></tr></thead>
+       <table class="acl-table"><thead><tr><th>来源节点</th><th>目标节点</th><th>允许端口</th><th>备注</th><th class="actions-head">操作</th></tr></thead>
         <tbody><tr v-for="a in matchedACLs" :key="a.id">
          <td><div class="node-tags"><span v-for="id in a.client_node_ids" :key="id" class="node-chip">{{nodeName(id)}}</span></div></td>
          <td><div class="node-tags"><span v-for="id in a.target_node_ids" :key="id" class="node-chip" :title="nodes.find(n=>n.id===id)?.virtual_ip">{{nodeName(id)}}</span></div></td>
          <td><code v-if="a.ports.length">TCP {{a.ports.join(', ')}}</code><code v-if="a.udp_ports?.length"> UDP {{a.udp_ports.join(', ')}}</code><span v-if="aclUnavailable(a)" class="forward-warning" title="入口或审批待确认"> !</span></td>
+         <td><span v-if="a.note" class="acl-note" :title="a.note">{{a.note}}</span><span v-else class="muted">—</span></td>
          <td><div class="actions"><button @click="open('acl',a)">编辑</button><button class="delete" @click="remove('acl',a)">删除</button></div></td>
         </tr></tbody>
        </table>

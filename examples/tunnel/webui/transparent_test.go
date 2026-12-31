@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -35,10 +36,10 @@ func TestTransparentAccess(t *testing.T) {
 	if err = db.QueryRow("SELECT count(*) FROM nodes WHERE virtual_ip<>''").Scan(&assigned); err != nil || assigned != 5 {
 		t.Fatal(assigned, err)
 	}
-	f := TransparentAccess{ClientNodeIDs: []int64{1, 2}, TargetNodeIDs: []int64{3, 4}, Ports: []int{443, 22}}
+	f := TransparentAccess{ClientNodeIDs: []int64{1, 2}, TargetNodeIDs: []int64{3, 4}, Ports: []int{443, 22}, Note: "SSH 与 HTTPS"}
 	w := call("POST", "/api/transparent-access", f, 201)
 	var saved TransparentAccess
-	if err = json.Unmarshal(w.Body.Bytes(), &saved); err != nil || saved.ID != 1 || len(saved.ClientNodeIDs) != 2 || len(saved.TargetNodeIDs) != 2 {
+	if err = json.Unmarshal(w.Body.Bytes(), &saved); err != nil || saved.ID != 1 || len(saved.ClientNodeIDs) != 2 || len(saved.TargetNodeIDs) != 2 || saved.Note != f.Note {
 		t.Fatal(saved, err)
 	}
 	bad := f
@@ -59,6 +60,15 @@ func TestTransparentAccess(t *testing.T) {
 	bad.Ports = nil
 	call("POST", "/api/transparent-access", bad, 400)
 	call("DELETE", "/api/nodes/3", nil, 409)
+	f.Note = "日常运维"
+	call("PUT", "/api/transparent-access/1", f, 200)
+	var remarks []TransparentAccess
+	w = call("GET", "/api/transparent-access", nil, 200)
+	if err = json.Unmarshal(w.Body.Bytes(), &remarks); err != nil || len(remarks) != 1 || remarks[0].Note != f.Note ||
+		!slices.Equal(remarks[0].ClientNodeIDs, saved.ClientNodeIDs) || !slices.Equal(remarks[0].TargetNodeIDs, saved.TargetNodeIDs) ||
+		!slices.Equal(remarks[0].Ports, saved.Ports) || !slices.Equal(remarks[0].UDPPorts, saved.UDPPorts) {
+		t.Fatal(remarks, err)
+	}
 	f.TargetNodeIDs = []int64{3, 4, 1}
 	f.Ports = []int{22, 443, 80}
 	call("PUT", "/api/transparent-access/1", f, 200)
