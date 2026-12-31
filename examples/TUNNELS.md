@@ -1,5 +1,7 @@
 # Apeiron Tunnel
 
+[English](TUNNELS.en.md) · **简体中文**
+
 基于 Apeiron 用户态 TCP 协议栈的可靠隧道。透明 TCP/UDP 访问使用 HTTP/2 CONNECT 多路复用，通过虚拟 IP 和目标原始端口直接访问远端服务，按节点公钥及端口授权。
 
 支持 Linux 和 macOS（amd64 / arm64），可从 [GitHub Releases](https://github.com/zmhawk/apeiron/releases) 下载 `qtcp_tunnel`，也可自行构建：

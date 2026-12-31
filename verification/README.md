@@ -1,5 +1,7 @@
 # Verus verification
 
+**English** · [简体中文（验证导览）](README.zh-CN.md)
+
 The ordinary Rust build has no Verus dependencies or proof runtime. Each
 verified executable function lives in the source used by the production qtcp
 data path. Only the `qtcp_verus` verification configuration activates proof

@@ -1,5 +1,7 @@
 # 链路 GSO、路由与防火墙实验部署
 
+[English](TUNNELS-ROUTER.en.md) · **简体中文**
+
 为 qtcp 传输线程创建独立 Linux 网络命名空间，通过专用 veth 接入应用所在的网络命名空间。路由端以普通 IP 转发处理 qtcp 报文，入站经过 PREROUTING（含 DNAT）、FORWARD，再进入 qtcp 设备；出站经过 PREROUTING、FORWARD、POSTROUTING（含 SNAT）。应用监听、认证、后端连接和 DNS 仍在原来的命名空间内，可以继续使用本地回环地址。
 
 需要 Linux、iproute2（含 `tc`）、nftables、iptables 和 Python 3。创建拓扑、管理规则需 root；qtcp 进入传输命名空间、使用链路设备和管理其防火墙需要相应的 `CAP_SYS_ADMIN`、`CAP_NET_RAW`、`CAP_NET_ADMIN` 权限。辅助工具支持 IPv4 和 IPv6 原生路由及可选 NAT，每个专用 veth 配置一种地址族。传输命名空间必须仅含 lo 和指定 veth，veth 对端必须在应用启动所在命名空间。

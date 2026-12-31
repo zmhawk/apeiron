@@ -11,7 +11,7 @@
 
 ## 入口
 
-- [公开 README](../../README.md)、[库配置](../../CONFIGURATION.md)、[Tunnel 使用](../../examples/TUNNELS.md)、[透明访问](../../examples/TRANSPARENT.md)。
+- [公开 README（中文）](../../README.zh-CN.md) / [English](../../README.md)、[库配置](../../CONFIGURATION.md)、[Tunnel 使用](../../examples/TUNNELS.md)、[透明访问](../../examples/TRANSPARENT.md)。
 - [架构](architecture.md)、[运行手册](runbook.md)、[交接](handoff.md)、[耐久陷阱](gotchas.md)、[图](diagrams/README.md)。
 - [性能测试方法](../../tools/benchmark/README.md)、[Verus 证明范围](../../verification/README.md)。
 - 本目录记录项目自身设计和验证；实际部署、凭据、节点地址与生产版本另由运维项目维护。

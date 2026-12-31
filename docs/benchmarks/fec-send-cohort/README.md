@@ -1,5 +1,7 @@
 # 固定速率裸协议对照
 
+[English](README.en.md) · **简体中文**
+
 2 vCPU Intel Core i3-8100，Linux 7.3.10，1.85 GiB RAM；双 veth / 逐包 netem，RTT 300 ms，MTU 1500，正向瓶颈 2 Gbps；默认 qtcp 与 TCP Brutal v2.0.2 均配置 1,000 Mbps 有效实收目标，名义发送 128 MiB / 接收 256 MiB。每工况种子 9271/9272，10 秒预热 + 30 秒测量，全部数据逐字节校验。qdisc 损伤仅正向；修复 FEC 按实际链路自动估算。
 
 - [qtcp 固定速率](fixed.json)（由 [无损与丢包](qtcp-cohort-fixed-clean-loss26.json) 和 [恶劣链路](qtcp-cohort-harsh26.json) 的同源、同二进制运行合并）

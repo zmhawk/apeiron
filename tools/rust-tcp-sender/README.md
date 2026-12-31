@@ -1,5 +1,7 @@
 # Rust TCP Linux sender (lab)
 
+**English** · [简体中文（使用导览）](README.zh-CN.md)
+
 Optional companion to the smoltcp integration branch. It uses this checkout
 directly, not a vendored tree or the registry package. It includes the
 Linux AF_PACKET sender, scatter/gather submission, ring and existing
@@ -25,7 +27,7 @@ The data-integrity runs were not throughput remeasurements.
 
 ## Experimental TCP Brutal (per connection)
 
-[本测试工具的环境变量与复测命令](lab-configuration.md) · [Rust 库接入文档](../../CONFIGURATION.md)
+[Lab environment variables and reproduction commands](lab-configuration.en.md) · [Rust library integration](../../CONFIGURATION.en.md)
 
 `SMOL_BRUTAL_MBPS=100 SMOL_BRUTAL_GAIN=15` selects a 100 Mbps IP-layer data wire-rate
 target and a 1.5× window gain. Omit both to keep the previous behavior.
@@ -485,7 +487,7 @@ The IID calculation is a budget rule, not a guarantee under correlated losses.
 
 ### Online copy-loss feedback (experimental)
 
-[重传副本配置：目标、公式与参数](lab-configuration.md#重传副本实验选项默认关闭)
+[Retransmission copy configuration](retransmission-config.en.md)
 
 For the every-repair policy add `SMOL_BRUTAL_REPAIR_LOSS_FEEDBACK=1`.
 The online gate arm `delta-wide24-every-feedback-40` sets the residual

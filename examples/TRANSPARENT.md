@@ -1,5 +1,7 @@
 # 透明 TCP/UDP 访问
 
+[English](TRANSPARENT.en.md) · **简体中文**
+
 每个远端使用一个虚拟 IP，连接时保留服务的原始端口。Linux 通过 TPROXY、macOS 通过 PF 在本机终结 TCP，再将业务字节流通过 Apeiron H2 CONNECT 发送；远端以节点公钥与 TCP/UDP 端口 ACL 授权，连接本机 IPv4 或 IPv6 回环地址。
 
 UDP 使用独立 H2 CONNECT 流传送数据报。通过两端的 `udp_ports` 授权指定端口，TCP 权限与 UDP 权限互不继承。

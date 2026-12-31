@@ -1,5 +1,7 @@
 # 可复现性能基准
 
+[English](README.en.md) · **简体中文**
+
 Linux 上使用实际 `qtcp_tunnel` 入口，默认 H2 + TLS 1.3 双向公钥认证、内存、Smart Brutal/重传 FEC 等均继承程序的生产默认值；固定有效实收目标 1000 Mbps 是测试变量，不是生产默认带宽。除了诊断计数，清除已有 QTCP 环境变量；Native GSO 使用实际产品默认，不需要额外参数；JSON 的 `native_gso` 是历史保留的手工 MAC 实验覆盖标志，实际是否发生原生聚合以 `runs[].native_gso_trains` 为准。
 
 要求 Linux root、iproute2（ip/tc/ss）、ethtool、Python 3.11+ 和内核 network namespace 支持。测试在独立网络与挂载命名空间中运行，不修改宿主机路由、网卡或防火墙。安装依赖、加载内核模块由操作者决定。

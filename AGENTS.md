@@ -15,4 +15,5 @@
 - **WARM**：先在 `docs/ai/` 用 `rg` 定位，再定向阅读 `architecture.md`、`runbook.md`、`gotchas.md`、`diagrams/README.md`、对应 `.mmd` 和现行 ADR。
 - **COLD**：仅明确追溯时定向读取 `history/`、`reports/`、`screenshots/`、`learning/` 和旧 ADR，交叉核对当前代码。
 - 架构、配置、协议状态以当前源码及可复现实验为准；公开 README 讲当前设计，不复述开发历史。
+- 对外使用文档维护独立中英两版，GitHub 首页 `README.md` 为英文、`README.zh-CN.md` 为中文；既有子文档路径不迁移，翻译使用 `.en.md` / `.zh-CN.md`。同次变更同步双语正文、互链和数字/命令。原始实验、证明明细及 JSON 数据保持单一来源；`docs/ai/` 仍用中文。
 - 维护交接快照不等于生产部署、发布 Release 或推送权限。

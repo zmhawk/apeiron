@@ -1,5 +1,7 @@
 # 普通 IP 路由档对照
 
+[English](2026-12-26-routed-comparison.en.md) · **简体中文**
+
 本记录属于 Native GSO 默认启用之前的版本及双 veth 拓扑，不能与三 veth 分段后逐包损伤的结果直接配对。
 
 ## 性能测试

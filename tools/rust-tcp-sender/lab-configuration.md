@@ -1,5 +1,7 @@
 # Linux 实验发送端配置
 
+[English](lab-configuration.en.md) · **简体中文**
+
 主分支的 qtcp 正式性能对照仅使用双端受控的 qtcp；标准 TCP 基线由 Linux 内核独立完成。旧的标准对端兼容、应用能力标记及 BBR 实验臂说明保留于 `experiments/rust-tcp-compat` 分支。
 
 参见 [库接入与配置](../../CONFIGURATION.md) 和 [主分支对照脚本](brutal-lab/compare.sh)。

@@ -1,5 +1,7 @@
 # Rust TCP 库接入与配置
 
+[English](CONFIGURATION.en.md) · **简体中文**
+
 > 用户态隧道的正式配置见 [Tunnel 配置](examples/TUNNELS.md)：默认传统 SACK、重传 FEC 和 Smart Brutal。本文同时保留 Rust 库低层 API；`SmartBrutalConfig::default()` 本身属于旧低层组合，不等同于隧道的当前默认配置。
 
 这个仓库提供的是 **用户态 TCP 协议栈**，不是独立运行的应用程序。应用提供收发 IP 包或以太网帧的设备，实现或选用 smoltcp 的 `phy::Device`，用 `Interface` 驱动 `SocketSet`。策略配在 **每个 `tcp::Socket`** 上，不作用于系统的 `std::net::TcpStream`，也不改 Linux 内核参数。
@@ -137,7 +139,7 @@ assert!(socket.set_smart_brutal(SmartBrutalConfig::default()));
 
 固定和自动 Brutal 均以**有效载荷实收速率**为目标，按近期唯一初发载荷与实际 IP 层发送字节的比例换算节拍预算，包含新数据、重传、FEC、副本以及 TCP/IP 头。纯 ACK、建连及关闭等控制报文保持独立及时发送，不含以太网等链路层开销。固定档填写期望有效吞吐，不是线路实发上限，也不保证物理带宽足够；自动档按交付样本上探或降速。低层实验 API `set_lab_brutal` 仍保留显式实发预算语义。接口 `lab_brutal_auto_stats()` 返回 `[交付率模型, 可保存的实收峰值, 有效带宽样本数, 目标上调次数, 目标下调次数]`。历史只存由连续有效交付轮次支持的实收，不存探速目标或发送速率。
 
-同路径的连接自动共享历史知识，但尚不共享发送预算。库默认跨进程持久化路径历史，但不内置跨进程发送预算协调，生产应用仍需管理同路径的并发预算。Linux 实验发送端已内置按路径与 4 小时档保存历史，并对同一路径的自动探速实例加锁，详见[实验发送端开关](tools/rust-tcp-sender/lab-configuration.md#智能-brutal-自动档)。
+同路径的连接自动共享历史知识，但尚不共享发送预算。库默认跨进程持久化路径历史，但不内置跨进程发送预算协调，生产应用仍需管理同路径的并发预算。Linux 实验发送端已内置按路径与 4 小时档保存历史，并对同一路径的自动探速实例加锁，详见[实验发送端开关](tools/rust-tcp-sender/lab-configuration.md)。
 
 ### BBR 短流节奏对照（实验）
 
