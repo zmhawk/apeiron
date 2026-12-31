@@ -75,7 +75,8 @@ def main():
             ap=launch_node(a,"A","100.64.90.11");bp=launch_node(b,"B","100.64.90.12")
             rows=wait_until(lambda:(res if len(res:=admin("GET","/api/nodes"))==2 else None))
             ids={r["name"]:r["id"] for r in rows}
-            for id in ids.values():admin("PUT",f"/api/nodes/{id}/approval",{"status":"approved"})
+            fingerprints={r["name"]:r["fingerprint"] for r in rows}
+            for name,id in ids.items():admin("PUT",f"/api/nodes/{id}/approval",{"status":"approved","fingerprint":fingerprints[name]})
             rows=admin("GET","/api/nodes");target=next(r["virtual_ip"] for r in rows if r["name"]=="B")
             acl=admin("POST","/api/transparent-access",{"client_node_ids":[ids["A"]],"target_node_ids":[ids["B"]],"ports":[18080,18082],"udp_ports":[18090]})
             start(b,"backend.log","python3","-u","-c",BACKEND,"B")
@@ -132,7 +133,7 @@ def main():
 
             wait_until(lambda:"qtcp_l4_" not in ns(a,"nft","list","tables"))
             print("ACL removal cleaned virtual route",flush=True)
-            admin("PUT",f"/api/nodes/{ids['A']}/approval",{"status":"rejected"})
+            admin("PUT",f"/api/nodes/{ids['A']}/approval",{"status":"rejected","fingerprint":fingerprints["A"]})
             wait_until(lambda:'"status":"rejected"' in __import__("base64").b64decode(json.loads(cache.read_text())["payload"]+"===").decode())
             print("revocation cached; no old route",flush=True)
             print("PASS: registration, TLS signed configuration, ACL, cache restart, wrong pin, mode conflict, revocation.",flush=True)

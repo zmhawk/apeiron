@@ -91,10 +91,10 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 	}
 	call("POST", "/api/config/poll", p, 401, false)
 	// A remote enrolling node cannot approve itself or read the catalog.
-	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "approved"}, 403, false)
+	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "approved", "fingerprint": fingerprintOf(spki)}, 403, false)
 	call("GET", "/api/nodes", nil, 403, false)
 	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{1}, TargetNodeIDs: []int64{2}, Ports: []int{22}}, 409, true)
-	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "approved"}, 200, true)
+	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "approved", "fingerprint": fingerprintOf(spki)}, 200, true)
 	p = makeProof("untrusted new display name", 42000, spki, key)
 	var r2 managedConfig
 	decodeConfig(call("POST", "/api/config/poll", p, 200, false), &r2)
@@ -143,7 +143,7 @@ func TestEnrollmentProofAndApproval(t *testing.T) {
 	if r3.ID == r.ID || r3.Status != "pending" {
 		t.Fatalf("name conflict: %+v", r3)
 	}
-	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "rejected"}, 200, true)
+	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "rejected", "fingerprint": fingerprintOf(spki)}, 200, true)
 	decodeConfig(call("POST", "/api/config/poll", makeProof("RN", 43000, spki, key), 200, false), &r2)
 	if r2.Status != "rejected" {
 		t.Fatal(r2)

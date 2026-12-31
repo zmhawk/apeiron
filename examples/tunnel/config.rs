@@ -42,6 +42,7 @@ pub struct Settings {
     pub client_permissions: Option<ClientPermissions>,
     pub manage_firewall: bool,
     pub max_connections: usize,
+    pub max_h2_streams: usize,
     pub tuning: Tuning,
     pub send_cache: Option<SendCache>,
     pub service_tuning: BTreeMap<String, Tuning>,
@@ -77,6 +78,8 @@ struct FileConfig {
     manage_firewall: bool,
     #[serde(default = "default_connections")]
     max_connections: usize,
+    #[serde(default = "default_h2_streams")]
+    max_h2_streams: usize,
     tuning: Option<TuningSpec>,
     send_cache: Option<SendCacheSpec>,
 }
@@ -183,6 +186,7 @@ pub(super) fn valid_virtual_ip(ip: IpAddr) -> bool {
 }
 
 fn default_connections() -> usize { 8 }
+fn default_h2_streams() -> usize { 1024 }
 fn yes() -> bool { true }
 
 fn certificate_path(base: &Path, value: Option<&PathBuf>, field: &str) -> Result<String, Error> {
@@ -403,6 +407,9 @@ impl FileConfig {
         if !super::qtcp_stream::connection_admission::valid_connection_limit(
             self.mode==Mode::Dial || self.dual_stack(),self.max_connections,tokio::sync::Semaphore::MAX_PERMITS) {
             return Err("max_connections must be positive and fit the dial semaphore".into());
+        }
+        if !super::http2::TcpBudget::valid_limit(self.max_h2_streams) {
+            return Err("max_h2_streams must be positive and fit the HTTP/2 stream limit".into());
         }
         if self.mode == Mode::Dial && self.peer.is_none() { return Err("dial requires peer (server IP)".into()); }
         if self.peer.is_some_and(|peer| peer.is_unspecified() || self.local_ip.is_some_and(|local| local.is_ipv4() != peer.is_ipv4() || local.is_unspecified())) {
@@ -679,7 +686,7 @@ impl Settings {
             protocol: config.protocol, mode: config.mode, interface, transport_namespace: config.transport_namespace, local_ip, dual_stack, peer_ip: config.peer,
             wire_port: config.port, listen: None, target: None, dynamic: false, virtual_ip: config.virtual_ip, udp_ports: config.udp_ports, reverse_ports: config.reverse_ports, reverse_ingress, transparent: config.transparent,
             socks_auth: None, services: config.services, forwards: config.forwards, tls, client_permissions, manage_firewall: config.manage_firewall,
-            max_connections: config.max_connections, tuning, send_cache, service_tuning, forward_tuning,
+            max_connections: config.max_connections, max_h2_streams: config.max_h2_streams, tuning, send_cache, service_tuning, forward_tuning,
         })
     }
     /// Preserve the original explicit invocation for existing deployments.
@@ -704,7 +711,7 @@ impl Settings {
             peer_ip: Some(peer_ip.parse()?), wire_port: wire_port.parse()?,
             listen: (mode == Mode::Dial).then_some(app), target: (mode == Mode::Accept).then_some(app),
             dynamic: false, virtual_ip: None, udp_ports: BTreeSet::new(), reverse_ports: BTreeSet::new(), reverse_ingress: BTreeMap::new(), transparent: false, socks_auth: None, services: BTreeMap::new(), forwards: BTreeMap::new(), tls, client_permissions: None, manage_firewall: false,
-            max_connections: default_connections(), tuning: Tuning { fixed_bps, fec_enabled: false, ..Tuning::default() }, send_cache: None, service_tuning: BTreeMap::new(), forward_tuning: BTreeMap::new(),
+            max_connections: default_connections(), max_h2_streams: default_h2_streams(), tuning: Tuning { fixed_bps, fec_enabled: false, ..Tuning::default() }, send_cache: None, service_tuning: BTreeMap::new(), forward_tuning: BTreeMap::new(),
         })
     }
 }
@@ -955,6 +962,24 @@ listen="127.0.0.1:8080"
         endpoint.max_connections=tokio::sync::Semaphore::MAX_PERMITS+1;
         assert!(endpoint.validate().is_err());
         endpoint.max_connections=0;
+        assert!(endpoint.validate().is_err());
+    }
+
+    #[test]
+    fn h2_stream_limit_is_safe_and_configurable() {
+        let mut endpoint=endpoint(r#"
+[listen]
+protocol="h2"
+port=41000
+[services.backend]
+target="127.0.0.1:80"
+"#,"listen");
+        assert_eq!(endpoint.max_h2_streams,1024);
+        endpoint.max_h2_streams=1;
+        assert!(endpoint.validate().is_ok());
+        endpoint.max_h2_streams=0;
+        assert!(endpoint.validate().is_err());
+        endpoint.max_h2_streams=u32::MAX as usize;
         assert!(endpoint.validate().is_err());
     }
 

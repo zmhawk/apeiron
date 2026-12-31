@@ -362,6 +362,7 @@ mod linux {
         group_tuning: Tuning,
         config: TlsConfig,
         protocol: Protocol,
+        h2_budget: http2::TcpBudget,
     ) -> Result<(), Error> {
         if permissions.is_some() && !matches!(&config, TlsConfig::Accept(_)) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "client permissions require mTLS").into());
@@ -400,7 +401,7 @@ mod linux {
                 routing,
                 group_tuning.h2_window(),
                 Duration::from_secs(heartbeat_secs(group_tuning)),
-                activity, group_tuning.configured_fec(),
+                activity, group_tuning.configured_fec(), h2_budget,
             )
             .await,
             TlsConfig::Accept(config) => {
@@ -413,7 +414,7 @@ mod linux {
                     routing,
                     group_tuning.h2_window(),
                     Duration::from_secs(heartbeat_secs(group_tuning)),
-                    activity, group_tuning.configured_fec(),
+                    activity, group_tuning.configured_fec(), h2_budget,
                 )
                 .await
             }
@@ -608,8 +609,11 @@ mod linux {
                 Routing::Named(Arc::new(NamedRoutes { services, forwards, transparent: config.transparent }))
             };
             let group_tuning = config.tuning;
+            let h2_budget = http2::TcpBudget::new(config.max_h2_streams);
+            let mut accept_tasks = tokio::task::JoinSet::new();
             loop {
                 let io = tokio::select! {
+                    _ = accept_tasks.join_next(), if !accept_tasks.is_empty()=>continue,
                     result = reverse_tasks.join_next(), if !reverse_tasks.is_empty() => {
                         if let Some(result) = result { result??; }
                         return Err("reverse listener stopped".into());
@@ -631,8 +635,9 @@ mod linux {
                 let protocol = config.protocol;
                 let routing = routing.clone();
                 let permissions = config.client_permissions.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = accept(io, routing, permissions, group_tuning, tls, protocol).await {
+                let h2_budget = h2_budget.clone();
+                accept_tasks.spawn(async move {
+                    if let Err(e) = accept(io, routing, permissions, group_tuning, tls, protocol, h2_budget).await {
                         eprintln!("qtcp tunnel connection: {e}");
                     }
                 });

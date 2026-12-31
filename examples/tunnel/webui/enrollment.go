@@ -2,26 +2,31 @@ package main
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 )
 
 const pollDomain = "apeiron-poll-v3\x00"
 const nonceTTL = 2 * time.Minute
-const maxNonces = 256
 const maxPending = 128
+const maxPendingPerSource = 8
+const pendingTTL = 24 * time.Hour
 
 func migrateEnrollment(db *sql.DB) error {
 	tx, err := db.Begin()
@@ -52,6 +57,7 @@ func migrateEnrollment(db *sql.DB) error {
 	for _, c := range []struct{ name, def string }{
 		{"registration", "TEXT NOT NULL DEFAULT 'manual' CHECK(registration IN ('manual','pending','approved','rejected'))"},
 		{"last_seen", "TEXT NOT NULL DEFAULT ''"},
+		{"enrollment_source", "TEXT NOT NULL DEFAULT ''"},
 		{"version", "TEXT NOT NULL DEFAULT ''"},
 		{"reported_addresses", "TEXT NOT NULL DEFAULT '[]'"},
 		{"reported_listen_port", "INTEGER NOT NULL DEFAULT 0 CHECK(reported_listen_port BETWEEN 0 AND 65535)"},
@@ -95,41 +101,105 @@ type enrollmentProof struct {
 
 var raw64 = base64.RawStdEncoding.Strict()
 
+// Direct socket source, never a client-controlled forwarding header.
+func enrollmentSource(r *http.Request) (string, error) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return "", err
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return "", err
+	}
+	return addr.Unmap().String(), nil
+}
+
+// A stateless 32-byte challenge: monotonic issuance time, random bytes,
+// and a 128-bit HMAC bound to the socket source. The ephemeral key and
+// monotonic epoch are reset together on restart; an outstanding ticket
+// from a previous process is invalid. Issuance never reserves a slot.
+func challengeMAC(key [32]byte, source string, body []byte) []byte {
+	h := hmac.New(sha256.New, key[:])
+	h.Write([]byte("apeiron-enrollment-challenge-v1\x00"))
+	h.Write([]byte(source))
+	h.Write(body)
+	return h.Sum(nil)[:16]
+}
+
 func (a *app) enrollmentChallenge(w http.ResponseWriter, r *http.Request) {
 	var request struct{}
 	if !decode(w, r, &request) {
 		return
 	}
-	now := time.Now()
-	a.enrollMu.Lock()
-	defer a.enrollMu.Unlock()
-	if a.nonces == nil {
-		a.nonces = make(map[string]time.Time)
-	}
-	for n, expires := range a.nonces {
-		if !expires.After(now) {
-			delete(a.nonces, n)
-		}
-	}
-	if len(a.nonces) >= maxNonces {
-		fail(w, 429, "注册请求过多，请稍后重试")
+	source, err := enrollmentSource(r)
+	if err != nil {
+		fail(w, 400, "注册来源无效")
 		return
 	}
-	var n [32]byte
-	if _, e := rand.Read(n[:]); e != nil {
+	var ticket [32]byte
+	if _, err := rand.Read(ticket[8:16]); err != nil {
 		fail(w, 500, "无法生成挑战")
 		return
 	}
-	encoded := raw64.EncodeToString(n[:])
-	a.nonces[encoded] = now.Add(nonceTTL)
-	respond(w, 200, challengeResponse{encoded, int(nonceTTL / time.Second)})
+	a.enrollMu.Lock()
+	if a.challengeEpoch.IsZero() {
+		if _, err := rand.Read(a.challengeKey[:]); err != nil {
+			a.enrollMu.Unlock()
+			fail(w, 500, "无法生成挑战")
+			return
+		}
+		a.challengeEpoch = time.Now()
+	}
+	stamp := uint64(time.Since(a.challengeEpoch).Nanoseconds()) + 1
+	if stamp <= a.challengeIssued {
+		stamp = a.challengeIssued + 1
+	}
+	a.challengeIssued = stamp
+	key := a.challengeKey
+	a.enrollMu.Unlock()
+	binary.BigEndian.PutUint64(ticket[:8], stamp)
+	copy(ticket[16:], challengeMAC(key, source, ticket[:16]))
+	respond(w, 200, challengeResponse{raw64.EncodeToString(ticket[:]), int(nonceTTL / time.Second)})
 }
-func (a *app) consumeNonce(nonce string) bool {
+
+func (a *app) verifyNonce(ticket []byte, source string) (uint64, bool) {
+	if len(ticket) != 32 {
+		return 0, false
+	}
+	a.enrollMu.Lock()
+	key, epoch, latest := a.challengeKey, a.challengeEpoch, a.challengeIssued
+	a.enrollMu.Unlock()
+	if epoch.IsZero() || !hmac.Equal(ticket[16:], challengeMAC(key, source, ticket[:16])) {
+		return 0, false
+	}
+	stamp := binary.BigEndian.Uint64(ticket[:8])
+	now := uint64(time.Since(epoch).Nanoseconds()) + 1
+	return stamp, stamp != 0 && stamp <= latest && (stamp > now || now-stamp <= uint64(nonceTTL))
+}
+
+// Only admitted, signature-verified identities get replay state. One
+// watermark per key; old watermarks expire with their tickets. No global
+// anonymous budget, and the same signed poll can never be accepted twice.
+func (a *app) consumeNonce(fingerprint string, stamp uint64) bool {
 	a.enrollMu.Lock()
 	defer a.enrollMu.Unlock()
-	expires, ok := a.nonces[nonce]
-	delete(a.nonces, nonce)
-	return ok && expires.After(time.Now())
+	now := uint64(time.Since(a.challengeEpoch).Nanoseconds()) + 1
+	if stamp <= now && now-stamp > uint64(nonceTTL) {
+		return false
+	}
+	if a.replayed == nil {
+		a.replayed = make(map[string]uint64)
+	}
+	for key, previous := range a.replayed {
+		if previous <= now && now-previous > uint64(nonceTTL) {
+			delete(a.replayed, key)
+		}
+	}
+	if stamp <= a.replayed[fingerprint] {
+		return false
+	}
+	a.replayed[fingerprint] = stamp
+	return true
 }
 
 // A canonical RFC 9881 SubjectPublicKeyInfo for ML-DSA-87.
@@ -168,6 +238,16 @@ func (a *app) pollConfig(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "挑战无效")
 		return
 	}
+	source, e := enrollmentSource(r)
+	if e != nil {
+		fail(w, 400, "注册来源无效")
+		return
+	}
+	stamp, valid := a.verifyNonce(nonce, source)
+	if !valid {
+		fail(w, 401, "挑战无效或已过期")
+		return
+	}
 	spki, e := raw64.DecodeString(proof.PublicKey)
 	if e != nil {
 		fail(w, 400, "公钥无效")
@@ -192,10 +272,6 @@ func (a *app) pollConfig(w http.ResponseWriter, r *http.Request) {
 	signed = append(signed, payload...)
 	if mldsa.Verify(key, signed, sig, nil) != nil {
 		fail(w, 401, "公钥身份证明失败")
-		return
-	}
-	if !a.consumeNonce(proof.Nonce) {
-		fail(w, 401, "挑战已过期或使用")
 		return
 	}
 	var p enrollmentPayload
@@ -224,6 +300,15 @@ func (a *app) pollConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	// Auto-enrolled, never-approved nodes are temporary. Preserve any
+	// operator-configured node or referenced ACL, even if still pending.
+	cutoff := time.Now().UTC().Add(-pendingTTL).Format(time.RFC3339)
+	if _, e = tx.ExecContext(r.Context(), `DELETE FROM nodes WHERE registration='pending' AND created_at < ? AND virtual_ip='' AND note=''
+  AND NOT EXISTS(SELECT 1 FROM transparent_sources WHERE node_id=nodes.id)
+  AND NOT EXISTS(SELECT 1 FROM transparent_targets WHERE node_id=nodes.id)`, cutoff); e != nil {
+		dbError(w, e)
+		return
+	}
 	var id int64
 	var status string
 	e = tx.QueryRowContext(r.Context(), "SELECT id,registration FROM nodes WHERE fingerprint=?", n.Fingerprint).Scan(&id, &status)
@@ -235,8 +320,17 @@ func (a *app) pollConfig(w http.ResponseWriter, r *http.Request) {
 			dbError(w, e)
 			return
 		}
-		if pending >= maxPending {
+		var fromSource int
+		if e = tx.QueryRowContext(r.Context(), "SELECT count(*) FROM nodes WHERE registration='pending' AND enrollment_source=?", source).Scan(&fromSource); e != nil {
+			dbError(w, e)
+			return
+		}
+		if pending >= maxPending || fromSource >= maxPendingPerSource {
 			fail(w, 429, "待审批节点过多")
+			return
+		}
+		if !a.consumeNonce(n.Fingerprint, stamp) {
+			fail(w, 401, "挑战已过期或使用")
 			return
 		}
 		// Name claims are not identities: preserve a conflicting existing node.
@@ -253,8 +347,8 @@ func (a *app) pollConfig(w http.ResponseWriter, r *http.Request) {
 			hash := sha256.Sum256(spki)
 			n.Name = fmt.Sprintf("%s-%s", string(rs), hex.EncodeToString(hash[:6]))
 		}
-		result, err := tx.ExecContext(r.Context(), `INSERT INTO nodes(name,addresses,listen_port,protocol,fingerprint,registration,last_seen,version,reported_addresses,reported_listen_port,reported_protocol)
-    VALUES(?,?,?,?,?,'pending',?,?,?,?,?)`, n.Name, string(addresses), n.ListenPort, n.Protocol, n.Fingerprint, now, p.Version, string(addresses), n.ListenPort, n.Protocol)
+		result, err := tx.ExecContext(r.Context(), `INSERT INTO nodes(name,addresses,listen_port,protocol,fingerprint,registration,last_seen,version,reported_addresses,reported_listen_port,reported_protocol,enrollment_source)
+    VALUES(?,?,?,?,?,'pending',?,?,?,?,?,?)`, n.Name, string(addresses), n.ListenPort, n.Protocol, n.Fingerprint, now, p.Version, string(addresses), n.ListenPort, n.Protocol, source)
 		if err != nil {
 			dbError(w, err)
 			return
@@ -262,6 +356,10 @@ func (a *app) pollConfig(w http.ResponseWriter, r *http.Request) {
 		id, e = result.LastInsertId()
 		status = "pending"
 	} else if e == nil {
+		if !a.consumeNonce(n.Fingerprint, stamp) {
+			fail(w, 401, "挑战已过期或使用")
+			return
+		}
 		if status == "manual" {
 			status = "pending"
 		}
@@ -311,12 +409,13 @@ func (a *app) approval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Status string `json:"status"`
+		Status      string `json:"status"`
+		Fingerprint string `json:"fingerprint"`
 	}
 	if !decode(w, r, &request) {
 		return
 	}
-	if request.Status != "approved" && request.Status != "rejected" {
+	if (request.Status != "approved" && request.Status != "rejected") || !validDigest(request.Fingerprint) {
 		fail(w, 400, "审批状态无效")
 		return
 	}
@@ -327,7 +426,7 @@ func (a *app) approval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	result, e := tx.ExecContext(ctx, "UPDATE nodes SET registration=?,updated_at=? WHERE id=? AND registration<>'manual'", request.Status, time.Now().UTC().Format(time.RFC3339), id)
+	result, e := tx.ExecContext(ctx, "UPDATE nodes SET registration=?,updated_at=? WHERE id=? AND fingerprint=? AND registration<>'manual'", request.Status, time.Now().UTC().Format(time.RFC3339), id, request.Fingerprint)
 	if e != nil {
 		dbError(w, e)
 		return

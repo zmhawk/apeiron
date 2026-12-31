@@ -59,6 +59,7 @@ TLS 1.3 固定使用 SecP384r1MLKEM1024 混合后量子密钥交换，采用 ML-
 | `tls.key` | 可选身份私钥路径，默认 `qtcp.key` |
 | `local_ip` / `interface` | 可选本机地址与网卡；主动端按路由识别，监听端默认 IPv4 + IPv6 |
 | `max_connections` | 底层 TCP 连接数，默认 8 |
+| `max_h2_streams` | H2 接收端每监听组同时工作的 TCP 流上限（IPv4/IPv6 和所有 H2 会话共享），默认 1024；包含反向待命流，不限制传输速率，UDP 独立计算 |
 
 Linux 通过 nftables TPROXY 实现虚拟 IP 接入；macOS 通过 PF 实现。容器网桥接入见 [透明访问](TRANSPARENT.md)。
 

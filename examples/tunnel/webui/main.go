@@ -64,11 +64,14 @@ type Node struct {
 	VirtualIP          string   `json:"virtual_ip"`
 }
 type app struct {
-	controllerKey *mldsa.PrivateKey
-	controllerURL string
-	db            *sql.DB
-	enrollMu      sync.Mutex
-	nonces        map[string]time.Time
+	controllerKey   *mldsa.PrivateKey
+	controllerURL   string
+	db              *sql.DB
+	enrollMu        sync.Mutex
+	challengeKey    [32]byte
+	challengeEpoch  time.Time
+	challengeIssued uint64
+	replayed        map[string]uint64
 }
 
 func openDB(path string) (*sql.DB, error) {

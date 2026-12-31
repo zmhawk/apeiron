@@ -83,7 +83,7 @@ async function open(kind,item=null){
 }
 async function approve(node,status){
  if(status==='rejected'&&!confirm('拒绝「'+node.name+'」的注册？'))return
- try{await api('/nodes/'+node.id+'/approval',{method:'PUT',body:JSON.stringify({status})});notify(status==='approved'?'节点已批准':'节点已拒绝');await reload()}catch(e){notify(e.message)}
+ try{await api('/nodes/'+node.id+'/approval',{method:'PUT',body:JSON.stringify({status,fingerprint:node.fingerprint})});notify(status==='approved'?'节点已批准':'节点已拒绝');await reload()}catch(e){notify(e.message)}
 }
 function lastSeen(n){if(!n.last_seen)return '—';return new Date(n.last_seen).toLocaleString('zh-CN',{hour12:false})}
 function regLabel(n){return {pending:'待审批',approved:'已批准',rejected:'已拒绝',manual:'手工录入'}[n.registration]||'—'}

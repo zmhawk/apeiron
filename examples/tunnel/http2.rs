@@ -23,6 +23,31 @@ const FRAME_SIZE: u32 = 64 * 1024;
 const READ_BATCH: usize = 256 * 1024;
 const SETUP: Duration = Duration::from_secs(10);
 
+/// A listener group shares one admission budget across all underlying
+/// H2 sessions (IPv4 and IPv6 included). It bounds backend sockets and
+/// tasks, not flow windows, pacing or bytes/sec. UDP keeps its own budget.
+#[derive(Clone)]
+pub(super) struct TcpBudget {
+    slots: Arc<tokio::sync::Semaphore>,
+    limit: usize,
+}
+impl TcpBudget {
+    pub(super) fn valid_limit(limit: usize) -> bool {
+        limit > 0 && limit <= tokio::sync::Semaphore::MAX_PERMITS
+            && limit <= u32::MAX as usize - udp::MAX_ASSOCIATIONS
+    }
+    pub(super) fn new(limit: usize) -> Self {
+        assert!(Self::valid_limit(limit));
+        Self { slots: Arc::new(tokio::sync::Semaphore::new(limit)), limit }
+    }
+    fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.slots.clone().try_acquire_owned().ok()
+    }
+    fn advertised_limit(&self) -> u32 {
+        (self.limit + udp::MAX_ASSOCIATIONS) as u32
+    }
+}
+
 async fn upload(mut src: impl AsyncRead + Unpin, mut dst: SendStream<Bytes>) -> Result<(), Error> {
     let mut buf = BytesMut::with_capacity(READ_BATCH);
     loop {
@@ -448,10 +473,12 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
     heartbeat: Duration,
     activity: Arc<PeerActivity>,
     configured_fec: bool,
+    tcp_budget: TcpBudget,
 ) -> Result<(), Error> {
     let mut conn = timeout(
         SETUP,
         h2::server::Builder::new()
+            .max_concurrent_streams(tcp_budget.advertised_limit())
             .max_send_buffer_size(SEND_BUFFER)
             .max_frame_size(FRAME_SIZE)
             .initial_window_size(window)
@@ -463,9 +490,12 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
     let heartbeat_task = keep_alive(ping, heartbeat, activity);
     tokio::pin!(heartbeat_task);
     let udp_slots=Arc::new(tokio::sync::Semaphore::new(udp::MAX_ASSOCIATIONS));
+    // Session exit drops this JoinSet, canceling backend tasks immediately.
+    let mut tasks=tokio::task::JoinSet::new();
     loop {
         let request = tokio::select! {
             result = &mut heartbeat_task => return result,
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
             request = conn.accept() => match request {
                 Some(request) => request,
                 None => return Ok(()),
@@ -527,7 +557,7 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             };
             let ip: std::net::IpAddr=req.uri().authority().and_then(requested_target)
                 .and_then(|(host,_)|host.parse().ok()).expect("validated virtual address");
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let _slot=slot;
                 let result: Result<(),Error>=async {
                     let Some(socket)=until_reset(&mut reply,udp::backend(ip,port)).await else {return Ok(())};
@@ -555,6 +585,10 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
         };
         let egress = match egress {
             Egress::Reverse(broker) if reverse && req.uri().authority().is_some_and(|a| a.as_str() == AUTHORITY) => {
+                let Some(slot)=tcp_budget.try_acquire() else {
+                    reject(&mut reply,StatusCode::SERVICE_UNAVAILABLE);
+                    continue;
+                };
                 let registration = if name.is_some_and(|n|n.starts_with("apeiron-l4-")) {
                     broker.register_bounded(8)
                 } else { Some(broker.register()) };
@@ -562,7 +596,8 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
                     reject(&mut reply,StatusCode::SERVICE_UNAVAILABLE);
                     continue;
                 };
-                tokio::spawn(async move {
+                tasks.spawn(async move {
+                    let _slot=slot;
                     let result: Result<(), Error> = async {
                         let assignment = tokio::select! {
                             result = &mut registration => result?,
@@ -600,7 +635,12 @@ pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
             reject(&mut reply,StatusCode::BAD_REQUEST);
             continue;
         };
-        tokio::spawn(async move {
+        let Some(slot)=tcp_budget.try_acquire() else {
+            reject(&mut reply,StatusCode::SERVICE_UNAVAILABLE);
+            continue;
+        };
+        tasks.spawn(async move {
+            let _slot=slot;
             let result: Result<(), Error> = async {
                 let connect = async {
                     if transparent.is_some() {
@@ -660,7 +700,7 @@ mod tests {
         let routing=Routing::Named(Arc::new(services::NamedRoutes {transparent:true,..Default::default()}))
             .restrict(Arc::new(BTreeSet::new()),Arc::from("test"),Arc::new(BTreeSet::from([1])),Arc::new(BTreeSet::from([port]))).unwrap();
         let (a,b)=tokio::io::duplex(256*1024);
-        let server=tokio::spawn(accept(b,routing,1024*1024,Duration::from_secs(15),PeerActivity::new(),false));
+        let server=tokio::spawn(accept(b,routing,1024*1024,Duration::from_secs(15),PeerActivity::new(),false,TcpBudget::new(1024)));
         let client=session(a,1024*1024,Duration::from_secs(15),PeerActivity::new(),false).await.unwrap();
         let target=format!("10.250.0.2:{port}").parse().unwrap();
         let mut ready=client.clone().ready().await.unwrap();
@@ -678,6 +718,52 @@ mod tests {
         let (reply,_send)=open_request(&mut client.clone().ready().await.unwrap(),Some(&target),None,false).unwrap();
         assert_eq!(reply.await.unwrap().status(),StatusCode::FORBIDDEN);
         echo.abort();server.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_budget_is_shared_across_sessions_and_released_on_reset_and_exit() {
+        use tokio::net::TcpListener;
+        let backend=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let routing=Routing::Single(Egress::Fixed(backend.local_addr().unwrap()));
+        let budget=TcpBudget::new(2);
+        let (a,b)=tokio::io::duplex(256*1024);
+        let (c,d)=tokio::io::duplex(256*1024);
+        let server1=tokio::spawn(accept(b,routing.clone(),1024*1024,Duration::from_secs(15),PeerActivity::new(),false,budget.clone()));
+        let server2=tokio::spawn(accept(d,routing,1024*1024,Duration::from_secs(15),PeerActivity::new(),false,budget.clone()));
+        let client1=session(a,1024*1024,Duration::from_secs(15),PeerActivity::new(),false).await.unwrap();
+        let client2=session(c,1024*1024,Duration::from_secs(15),PeerActivity::new(),false).await.unwrap();
+        let (r1,mut s1)=open_request(&mut client1.clone().ready().await.unwrap(),None,None,false).unwrap();
+        let _r1=r1.await.unwrap().into_body();
+        let (_local1,_)=timeout(SETUP,backend.accept()).await.unwrap().unwrap();
+        let (r2,_s2)=open_request(&mut client2.clone().ready().await.unwrap(),None,None,false).unwrap();
+        let _r2=r2.await.unwrap().into_body();
+        let (_local2,_)=timeout(SETUP,backend.accept()).await.unwrap().unwrap();
+        assert_eq!(budget.slots.available_permits(),0);
+        let (rejected,_send)=open_request(&mut client2.clone().ready().await.unwrap(),None,None,false).unwrap();
+        assert_eq!(rejected.await.unwrap().status(),StatusCode::SERVICE_UNAVAILABLE);
+        assert!(timeout(Duration::from_millis(50),backend.accept()).await.is_err());
+        s1.send_reset(h2::Reason::CANCEL);
+        timeout(SETUP,async {
+            while budget.slots.available_permits()!=1 {tokio::task::yield_now().await}
+        }).await.unwrap();
+        let (r3,mut s3)=open_request(&mut client2.clone().ready().await.unwrap(),None,None,false).unwrap();
+        let r3=r3.await.unwrap();
+        assert_eq!(r3.status(),StatusCode::OK);
+        let mut r3=r3.into_body();
+        let (mut local3,_)=timeout(SETUP,backend.accept()).await.unwrap().unwrap();
+        s3.send_data(Bytes::from_static(b"hello"),false).unwrap();
+        let mut data=[0;5];
+        timeout(SETUP,local3.read_exact(&mut data)).await.unwrap().unwrap();
+        assert_eq!(&data,b"hello");
+        local3.write_all(b"world").await.unwrap();
+        let data=timeout(SETUP,r3.data()).await.unwrap().unwrap().unwrap();
+        assert_eq!(data,b"world".as_slice());
+        server2.abort();
+        let _=server2.await;
+        timeout(SETUP,async {
+            while budget.slots.available_permits()!=2 {tokio::task::yield_now().await}
+        }).await.unwrap();
+        server1.abort();
     }
 
     #[tokio::test(start_paused = true)]

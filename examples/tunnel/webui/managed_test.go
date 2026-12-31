@@ -92,8 +92,8 @@ func TestManagedPull(t *testing.T) {
 	if p := pull(actors[0]); p.Status != "pending" || p.Config != "" {
 		t.Fatal(p)
 	}
-	for _, id := range []string{"1", "2", "3"} {
-		call("PUT", "/api/nodes/"+id+"/approval", map[string]string{"status": "approved"}, 200, true)
+	for i, id := range []string{"1", "2", "3"} {
+		call("PUT", "/api/nodes/"+id+"/approval", map[string]string{"status": "approved", "fingerprint": actors[i].fp}, 200, true)
 	}
 	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{1}, TargetNodeIDs: []int64{2}, Ports: []int{22, 443}, UDPPorts: []int{53, 123}}, 201, true)
 	call("POST", "/api/transparent-access", TransparentAccess{ClientNodeIDs: []int64{1}, TargetNodeIDs: []int64{2, 3}, Ports: []int{1080}, UDPPorts: []int{53}}, 201, true)
@@ -148,7 +148,7 @@ func TestManagedPull(t *testing.T) {
 		t.Fatal("reverse-only target missing or got unintended direct access")
 	}
 	call("POST", "/api/config/poll", proof(actors[0], pollDomain, []byte("{}")), 403, false)
-	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "rejected"}, 200, true)
+	call("PUT", "/api/nodes/1/approval", map[string]string{"status": "rejected", "fingerprint": actors[0].fp}, 200, true)
 	if p := pullWithRevision(actors[0], aconf.Revision); p.Status != "rejected" || p.Config != "" || p.Unchanged || p.Revision == aconf.Revision {
 		t.Fatal("revocation failed")
 	}
