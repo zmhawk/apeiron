@@ -10,3 +10,7 @@ qtcp.key
 .qtcp-key-*.tmp
 
 __pycache__
+
+# Project-memory handoff lock and atomic replacement staging.
+/docs/ai/.handoff.lock
+/docs/ai/.handoff.md.tmp

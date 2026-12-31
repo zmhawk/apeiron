@@ -1,0 +1,11 @@
+flowchart LR
+    A["业务 TCP / UDP"] --> B["虚拟 IP + 原目标端口"]
+    B --> C["Linux TPROXY / macOS PF"]
+    C --> D["H2 CONNECT 流"]
+    D --> E["TLS 1.3 / RPK"]
+    E --> F["Apeiron TCP<br/>Smart Brutal / SACK / 重传 FEC"]
+    F --> G["Linux device / macOS BPF"]
+    G --> H["IP 网络"]
+    H --> I["远端 Apeiron TCP"]
+    I --> J["TLS 身份 + TCP/UDP 端口 ACL"]
+    J --> K["对应回环端口"]
